@@ -7,3 +7,7 @@ updates:
       time: "12:00"
       timezone: CET
     open-pull-requests-limit: 10
+    groups:
+      grammers:
+        patterns:
+          - "grammers-*"
