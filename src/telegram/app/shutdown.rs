@@ -29,6 +29,10 @@ impl Shutdown {
         self.token.cancel();
     }
 
+    pub(crate) fn process_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
     pub(crate) fn work_cancelled(&self) -> bool {
         self.work.is_cancelled()
     }

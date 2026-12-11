@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use grammers_client::Client;
+use grammers_mtsender::InvocationError;
 use grammers_session::types::PeerRef;
 use indicatif::MultiProgress;
 use log::{debug, error, info, trace, warn};
@@ -22,18 +23,22 @@ use crate::telegram::downloader::{
 use crate::telegram::filter::{Parser, Value, VarLookup};
 use crate::telegram::storage::ChatData;
 
-use super::shutdown::{Shutdown, flood_wait_secs, sleep_cancellable, wait_paused};
+use super::shutdown::{Shutdown, sleep_cancellable, wait_paused};
 use super::state::{persist_state, sync_retry_set};
+
+const ITER_ERROR_RETRY_LIMIT: u32 = 3;
+const RETRY_FETCH_BATCH_SIZE: usize = 100;
 
 /// Outcome of scanning one chat.
 ///
-/// `completed` is false when the scan was interrupted by shutdown; in that case
-/// `last_id` is the chat's existing `last_read_message_id` (unchanged) so the
-/// unscanned range is revisited next run, and any in-flight downloads are
-/// captured in the live retry set.
+/// `completed` is false when the scan was interrupted or errored. `advance_cursor`
+/// is true only when the full message range was scanned without error (and not
+/// aborted by process shutdown), so unseen messages are never skipped.
 struct ChatOutcome {
     completed: bool,
+    advance_cursor: bool,
     last_id: i32,
+    error: Option<String>,
     report: ChatScanReport,
 }
 
@@ -178,11 +183,13 @@ async fn finish_chat(
     report.chats.push(outcome.report);
     sync_retry_set(data_chats, chat_id, &live_retry).await;
 
-    if outcome.completed || shutdown.work_cancelled() {
-        // The cursor and retry IDs must become durable together.
-        if let Some(data) = data_chats.get_mut(chat_id) {
-            data.last_read_message_id = data.last_read_message_id.max(outcome.last_id);
-        }
+    if outcome.advance_cursor
+        && let Some(data) = data_chats.get_mut(chat_id)
+    {
+        data.last_read_message_id = data.last_read_message_id.max(outcome.last_id);
+    }
+    if outcome.advance_cursor || outcome.error.is_some() {
+        // The cursor and drained retry IDs must become durable together.
         persist_state(
             &runtime.web_state.database,
             &runtime.file_ids,
@@ -190,6 +197,11 @@ async fn finish_chat(
             runtime.web_state.history_cutoff(),
         )
         .await?;
+    }
+    if let Some(err) = &outcome.error {
+        error!("chat {chat_id}: {err}");
+        Ok(!shutdown.is_cancelled())
+    } else if outcome.completed {
         debug!(
             "chat {chat_id}: scan complete - last_read advanced to {}, {} id(s) pending retry",
             outcome.last_id,
@@ -201,8 +213,13 @@ async fn finish_chat(
         Ok(true)
     } else {
         info!(
-            "chat {chat_id}: scan interrupted at msg {} - state preserved for resume",
-            outcome.last_id
+            "chat {chat_id}: scan interrupted at msg {} - {}",
+            outcome.last_id,
+            if outcome.advance_cursor {
+                "cursor advanced past cancelled batch"
+            } else {
+                "state preserved for resume"
+            }
         );
         Ok(false)
     }
@@ -214,6 +231,8 @@ struct ChatScan {
     stats: Arc<ChatStats>,
     last_read_message_id: i32,
     last_id: i32,
+    scan_completed: bool,
+    error: Option<anyhow::Error>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -227,11 +246,11 @@ async fn process_chat(
     shutdown: &Shutdown,
     dialogs: &mut DialogLookup,
 ) -> anyhow::Result<ChatScan> {
-    // `retry_ids` mirrors the live set purely for scan-control: it tracks which
-    // retry ids have NOT yet been seen so the scan knows when it can stop. The
-    // live set itself is mutated by the download tasks (success removes, failure
-    // inserts) and is what gets persisted as `ids_to_retry`.
-    let mut retry_ids = live_retry.lock().await.clone();
+    let mut outstanding_retries: HashSet<i32> = {
+        let mut live = live_retry.lock().await;
+        live.retain(|&id| id > 0);
+        live.clone()
+    };
     let mut last_id = last_read_message_id;
     let stats = Arc::new(ChatStats::default());
 
@@ -239,7 +258,7 @@ async fn process_chat(
         "chat {}: beginning scan (from msg {}, {} id(s) to retry)",
         chat_cfg.chat_id,
         last_id,
-        retry_ids.len()
+        outstanding_retries.len()
     );
 
     let (peer, channel_name) = resolve_chat(client, &chat_cfg.chat_id, dialogs).await?;
@@ -255,6 +274,9 @@ async fn process_chat(
     let filter_fn = build_filter_fn(chat_cfg);
     let task_cfg = Arc::new(cfg.clone());
     let mut tasks = JoinSet::new();
+    let mut history_finished = false;
+    let mut scan_error: Option<anyhow::Error> = None;
+    let mut iter_errors: u32 = 0;
 
     loop {
         if shutdown.is_cancelled() {
@@ -266,20 +288,48 @@ async fn process_chat(
 
         let msg = tokio::select! {
             r = messages.next() => match r {
-                Ok(Some(m)) => m,
-                Ok(None) => break,
-                Err(e) => {
-                    let err_str = e.to_string();
-                    let (secs, label) = match flood_wait_secs(&err_str) {
-                        Some(s) => (s, "FLOOD_WAIT"),
-                        None => (1, "iterator error"),
-                    };
-                    warn!("chat {}: {label} - sleeping {secs}s", chat_cfg.chat_id);
-                    if sleep_cancellable(shutdown, Duration::from_secs(secs)).await {
+                Ok(Some(m)) => {
+                    iter_errors = 0;
+                    m
+                }
+                Ok(None) => {
+                    history_finished = true;
+                    break;
+                }
+                Err(e) => match classify_iter_error(&e) {
+                    IterErrorAction::FloodWait(secs) => {
+                        warn!(
+                            "chat {}: FLOOD_WAIT - sleeping {secs}s ({e:#})",
+                            chat_cfg.chat_id
+                        );
+                        if sleep_cancellable(shutdown, Duration::from_secs(secs)).await {
+                            break;
+                        }
+                        continue;
+                    }
+                    IterErrorAction::Fail => {
+                        warn!("chat {}: message scan failed: {e:#}", chat_cfg.chat_id);
+                        scan_error = Some(e.into());
                         break;
                     }
-                    continue;
-                }
+                    IterErrorAction::Retry => {
+                        iter_errors += 1;
+                        if iter_errors >= ITER_ERROR_RETRY_LIMIT {
+                            warn!("chat {}: message scan failed: {e:#}", chat_cfg.chat_id);
+                            scan_error = Some(e.into());
+                            break;
+                        }
+                        let secs = u64::from(iter_errors);
+                        warn!(
+                            "chat {}: iterator error ({iter_errors}/{ITER_ERROR_RETRY_LIMIT}) - sleeping {secs}s: {e:#}",
+                            chat_cfg.chat_id
+                        );
+                        if sleep_cancellable(shutdown, Duration::from_secs(secs)).await {
+                            break;
+                        }
+                        continue;
+                    }
+                },
             },
             _ = shutdown.cancelled() => break,
         };
@@ -287,94 +337,289 @@ async fn process_chat(
         stats.scanned.fetch_add(1, Ordering::Relaxed);
         let msg_id = msg.id();
 
-        if msg_id <= last_read_message_id && !retry_ids.remove(&msg_id) {
-            if retry_ids.is_empty() {
-                break;
-            }
-            continue;
+        if msg_id <= last_read_message_id {
+            history_finished = true;
+            break;
         }
 
+        let was_retry = outstanding_retries.remove(&msg_id);
         if msg_id > last_id {
             last_id = msg_id;
         }
 
-        let Some(media) = msg.media() else {
-            continue;
-        };
-        if !media_matches_config(&media, cfg) {
-            trace!(
-                "chat={} msg={msg_id}: media type not in config, skipped",
-                chat_cfg.chat_id
-            );
-            continue;
-        }
-
-        if !filter_fn(&msg) {
-            trace!("chat={} msg={msg_id}: filtered out", chat_cfg.chat_id);
-            continue;
-        }
-
-        let client = client.clone();
-        let cfg = task_cfg.clone();
-        let file_ids = runtime.file_ids.clone();
-        let live_retry = live_retry.clone();
-        let stats = stats.clone();
-        let shutdown = shutdown.clone();
-        let Some(permit) = runtime
-            .downloads
-            .acquire(None, || Some(cfg.max_download_task), shutdown.cancelled())
-            .await
-        else {
+        if !enqueue_message(
+            client,
+            &task_cfg,
+            &chat_cfg.chat_id,
+            msg,
+            was_retry,
+            filter_fn.as_ref(),
+            &live_retry,
+            &stats,
+            runtime,
+            shutdown,
+            &mut tasks,
+        )
+        .await
+        {
             break;
-        };
-
-        let mp = runtime.mp.clone();
-        let web_state = runtime.web_state.clone();
-        let chat_id = chat_cfg.chat_id.clone();
-        tasks.spawn(async move {
-            let _permit = permit;
-            match download_media_inner(
-                &client,
-                &msg,
-                &cfg,
-                &file_ids,
-                mp.as_ref(),
-                &web_state,
-                &shutdown,
-            )
-            .await
-            {
-                Ok(true) => {
-                    stats.downloaded.fetch_add(1, Ordering::Relaxed);
-                    live_retry.lock().await.remove(&msg.id());
-                }
-                Ok(false) => {
-                    stats.skipped.fetch_add(1, Ordering::Relaxed);
-                    live_retry.lock().await.remove(&msg.id());
-                }
-                Err(e) => {
-                    if shutdown.is_cancelled() {
-                        debug!(
-                            "chat={chat_id} msg={}: interrupted - kept for resume",
-                            msg.id()
-                        );
-                    } else {
-                        error!("chat={chat_id} msg={}: download failed - {e:#}", msg.id());
-                        stats.failed.fetch_add(1, Ordering::Relaxed);
-                        live_retry.lock().await.insert(msg.id());
-                    }
-                }
-            }
-        });
-        drain_finished_tasks(&mut tasks);
+        }
     }
 
+    let mut retries_finished = history_finished && scan_error.is_none();
+    if retries_finished && !outstanding_retries.is_empty() {
+        let mut remaining: Vec<i32> = outstanding_retries.into_iter().collect();
+        remaining.sort_unstable_by(|a, b| b.cmp(a));
+        for batch in remaining.chunks(RETRY_FETCH_BATCH_SIZE) {
+            if shutdown.is_cancelled() || !wait_paused(&runtime.web_state, shutdown).await {
+                retries_finished = false;
+                break;
+            }
+            let fetched =
+                match fetch_retry_batch(client, peer, batch, &chat_cfg.chat_id, shutdown).await {
+                    Ok(Some(fetched)) => fetched,
+                    Ok(None) => {
+                        retries_finished = false;
+                        break;
+                    }
+                    Err(e) => {
+                        scan_error = Some(e);
+                        retries_finished = false;
+                        break;
+                    }
+                };
+            debug_assert_eq!(fetched.len(), batch.len());
+            let mut live_messages = Vec::new();
+            let mut missing = Vec::new();
+            for (&id, slot) in batch.iter().zip(fetched) {
+                match slot {
+                    Some(msg)
+                        if !matches!(msg.raw, grammers_client::tl::enums::Message::Empty(_)) =>
+                    {
+                        live_messages.push(msg);
+                    }
+                    _ => missing.push(id),
+                }
+            }
+            if !missing.is_empty() {
+                let mut live = live_retry.lock().await;
+                for id in &missing {
+                    live.remove(id);
+                }
+                debug!(
+                    "chat {}: pruned {} deleted or missing retry id(s)",
+                    chat_cfg.chat_id,
+                    missing.len()
+                );
+            }
+            for msg in live_messages {
+                if shutdown.is_cancelled() || !wait_paused(&runtime.web_state, shutdown).await {
+                    retries_finished = false;
+                    break;
+                }
+                stats.scanned.fetch_add(1, Ordering::Relaxed);
+                if !enqueue_message(
+                    client,
+                    &task_cfg,
+                    &chat_cfg.chat_id,
+                    msg,
+                    true,
+                    filter_fn.as_ref(),
+                    &live_retry,
+                    &stats,
+                    runtime,
+                    shutdown,
+                    &mut tasks,
+                )
+                .await
+                {
+                    retries_finished = false;
+                    break;
+                }
+            }
+            if !retries_finished {
+                break;
+            }
+        }
+    }
+
+    let scan_completed = history_finished && retries_finished && scan_error.is_none();
     Ok(ChatScan {
         tasks,
         stats,
         last_read_message_id,
         last_id,
+        scan_completed,
+        error: scan_error,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_message(
+    client: &Client,
+    task_cfg: &Arc<Config>,
+    chat_id: &str,
+    msg: grammers_client::message::Message,
+    was_retry: bool,
+    filter_fn: &(dyn Fn(&grammers_client::message::Message) -> bool + Send + Sync),
+    live_retry: &Arc<Mutex<HashSet<i32>>>,
+    stats: &Arc<ChatStats>,
+    runtime: &DownloadRuntime,
+    shutdown: &Shutdown,
+    tasks: &mut JoinSet<()>,
+) -> bool {
+    let msg_id = msg.id();
+    let Some(media) = msg.media() else {
+        if was_retry {
+            live_retry.lock().await.remove(&msg_id);
+        }
+        return true;
+    };
+    if !media_matches_config(&media, task_cfg) {
+        trace!("chat={chat_id} msg={msg_id}: media type not in config, skipped");
+        if was_retry {
+            live_retry.lock().await.remove(&msg_id);
+        }
+        return true;
+    }
+
+    if !filter_fn(&msg) {
+        trace!("chat={chat_id} msg={msg_id}: filtered out");
+        if was_retry {
+            live_retry.lock().await.remove(&msg_id);
+        }
+        return true;
+    }
+
+    let Some(permit) = runtime
+        .downloads
+        .acquire(
+            None,
+            || Some(task_cfg.max_download_task),
+            shutdown.cancelled(),
+        )
+        .await
+    else {
+        return false;
+    };
+
+    let client = client.clone();
+    let cfg = Arc::clone(task_cfg);
+    let file_ids = runtime.file_ids.clone();
+    let live_retry = live_retry.clone();
+    let stats = stats.clone();
+    let shutdown = shutdown.clone();
+    let mp = runtime.mp.clone();
+    let web_state = runtime.web_state.clone();
+    let chat_id = chat_id.to_string();
+    tasks.spawn(async move {
+        let _permit = permit;
+        match download_media_inner(
+            &client,
+            &msg,
+            &cfg,
+            &file_ids,
+            mp.as_ref(),
+            &web_state,
+            &shutdown,
+        )
+        .await
+        {
+            Ok(true) => {
+                stats.downloaded.fetch_add(1, Ordering::Relaxed);
+                live_retry.lock().await.remove(&msg.id());
+            }
+            Ok(false) => {
+                stats.skipped.fetch_add(1, Ordering::Relaxed);
+                live_retry.lock().await.remove(&msg.id());
+            }
+            Err(e) => {
+                if shutdown.is_cancelled() {
+                    debug!(
+                        "chat={chat_id} msg={}: interrupted - kept for resume",
+                        msg.id()
+                    );
+                } else {
+                    error!("chat={chat_id} msg={}: download failed - {e:#}", msg.id());
+                    stats.failed.fetch_add(1, Ordering::Relaxed);
+                    live_retry.lock().await.insert(msg.id());
+                }
+            }
+        }
+    });
+    drain_finished_tasks(tasks);
+    true
+}
+
+async fn fetch_retry_batch(
+    client: &Client,
+    peer: PeerRef,
+    batch: &[i32],
+    chat_id: &str,
+    shutdown: &Shutdown,
+) -> anyhow::Result<Option<Vec<Option<grammers_client::message::Message>>>> {
+    let mut errors: u32 = 0;
+    loop {
+        if shutdown.is_cancelled() {
+            return Ok(None);
+        }
+        let fetched = tokio::select! {
+            r = client.get_messages_by_id(peer, batch) => r,
+            _ = shutdown.cancelled() => return Ok(None),
+        };
+        match fetched {
+            Ok(messages) => return Ok(Some(messages)),
+            Err(e) => match classify_iter_error(&e) {
+                IterErrorAction::FloodWait(secs) => {
+                    warn!("chat {chat_id}: FLOOD_WAIT fetching retries - sleeping {secs}s ({e:#})");
+                    if sleep_cancellable(shutdown, Duration::from_secs(secs)).await {
+                        return Ok(None);
+                    }
+                }
+                IterErrorAction::Fail => return Err(e.into()),
+                IterErrorAction::Retry => {
+                    errors += 1;
+                    if errors >= ITER_ERROR_RETRY_LIMIT {
+                        return Err(e.into());
+                    }
+                    let secs = u64::from(errors);
+                    warn!(
+                        "chat {chat_id}: retry fetch error ({errors}/{ITER_ERROR_RETRY_LIMIT}) - sleeping {secs}s: {e:#}"
+                    );
+                    if sleep_cancellable(shutdown, Duration::from_secs(secs)).await {
+                        return Ok(None);
+                    }
+                }
+            },
+        }
+    }
+}
+
+enum IterErrorAction {
+    FloodWait(u64),
+    Retry,
+    Fail,
+}
+
+fn classify_iter_error(err: &InvocationError) -> IterErrorAction {
+    match err {
+        InvocationError::Rpc(rpc) if rpc.code == 420 || rpc.is("FLOOD_WAIT*") => {
+            let secs = rpc.value.filter(|&v| v > 0).map(u64::from).unwrap_or(60);
+            IterErrorAction::FloodWait(secs)
+        }
+        // Client, auth, and permission errors (4xx except 420) are permanent.
+        InvocationError::Rpc(rpc) if (400..500).contains(&rpc.code) => IterErrorAction::Fail,
+        // Session, runner shutdown, invalid DC, and auth failures will not recover via retry.
+        InvocationError::Session(_)
+        | InvocationError::Dropped(_)
+        | InvocationError::InvalidDc
+        | InvocationError::Authentication(_) => IterErrorAction::Fail,
+        // 5xx RPC, I/O, transport, and deserialize errors get bounded retries.
+        InvocationError::Rpc(_)
+        | InvocationError::Io(_)
+        | InvocationError::Transport(_)
+        | InvocationError::Deserialize(_) => IterErrorAction::Retry,
+    }
 }
 
 async fn drain_chat(chat_cfg: &ChatConfig, scan: ChatScan, shutdown: &Shutdown) -> ChatOutcome {
@@ -383,10 +628,12 @@ async fn drain_chat(chat_cfg: &ChatConfig, scan: ChatScan, shutdown: &Shutdown) 
         stats,
         last_read_message_id,
         last_id,
+        scan_completed,
+        error,
     } = scan;
     // Process shutdown preserves partial files. User cancellation drains writers
     // cooperatively before the worker deletes their files and checkpoints.
-    if shutdown.is_cancelled() && !shutdown.work_cancelled() {
+    if shutdown.process_cancelled() {
         tasks.abort_all();
     }
     while let Some(result) = tasks.join_next().await {
@@ -397,13 +644,23 @@ async fn drain_chat(chat_cfg: &ChatConfig, scan: ChatScan, shutdown: &Shutdown) 
         }
     }
 
-    let completed = !shutdown.is_cancelled();
-    let last_id = if completed || shutdown.work_cancelled() {
+    let error = error.map(|e| format!("{e:#}"));
+    let completed = scan_completed && error.is_none() && !shutdown.is_cancelled();
+    // Advance the cursor only when the entire message range was actually scanned.
+    // On user cancellation after a completed scan, advancing avoids restarting
+    // downloads the user explicitly discarded; on an incomplete scan or process
+    // shutdown, keep the prior cursor so unseen messages are revisited next run.
+    let advance_cursor = completed
+        || (scan_completed
+            && error.is_none()
+            && shutdown.work_cancelled()
+            && !shutdown.process_cancelled());
+    let last_id = if advance_cursor {
         last_id
     } else {
         last_read_message_id
     };
-    let level = if stats.failed.load(Ordering::Relaxed) > 0 {
+    let level = if error.is_some() || stats.failed.load(Ordering::Relaxed) > 0 {
         log::Level::Warn
     } else if stats.downloaded.load(Ordering::Relaxed) > 0 || !completed {
         log::Level::Info
@@ -419,12 +676,20 @@ async fn drain_chat(chat_cfg: &ChatConfig, scan: ChatScan, shutdown: &Shutdown) 
         stats.skipped.load(Ordering::Relaxed),
         stats.failed.load(Ordering::Relaxed),
         last_id,
-        if completed { "" } else { " [interrupted]" }
+        if error.is_some() {
+            " [error]"
+        } else if completed {
+            ""
+        } else {
+            " [interrupted]"
+        }
     );
 
     ChatOutcome {
         completed,
+        advance_cursor,
         last_id,
+        error: error.clone(),
         report: ChatScanReport {
             chat_id: chat_cfg.chat_id.clone(),
             scanned: stats.scanned.load(Ordering::Relaxed),
@@ -432,7 +697,7 @@ async fn drain_chat(chat_cfg: &ChatConfig, scan: ChatScan, shutdown: &Shutdown) 
             skipped: stats.skipped.load(Ordering::Relaxed),
             failed: stats.failed.load(Ordering::Relaxed),
             completed,
-            error: None,
+            error,
         },
     }
 }
