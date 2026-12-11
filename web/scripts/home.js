@@ -145,7 +145,7 @@ function libraryTransfer(task) {
 function activeDownloads() {
   return [
     ...(telegram?.active || []).map((item) => ({
-      id: `telegram:${item.msg_id}:${item.path}`,
+      id: item.id != null ? `telegram:${item.id}` : `telegram:${item.msg_id}:${item.path}`,
       source: 'Telegram', name: item.file_name,
       detail: `${item.source_name ? `${item.source_name} · ` : ''}${telegram.paused ? 'Paused' : `${sizeLabel(item.downloaded)} / ${sizeLabel(item.total)}`}`,
       progress: item.percent, status: telegram.paused ? 'Paused' : sizeLabel(item.speed),

@@ -428,7 +428,7 @@ mod tests {
             let ids =
                 std::sync::Arc::new(tokio::sync::Mutex::new(rustc_hash::FxHashMap::default()));
             assert!(
-                super::super::finalize::finalize_download(7, "42", &ids, &item, 8, &state)
+                super::super::finalize::finalize_download(1, 7, "42", &ids, &item, 8, &state)
                     .await
                     .is_err()
             );

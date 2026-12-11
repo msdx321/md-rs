@@ -363,7 +363,7 @@ function render(snapshot) {
   document.querySelector('#tasks-empty').style.display = snapshot.active.length ? 'none' : 'block';
   for (const item of snapshot.active) {
     const row = document.createElement('tr');
-    row.dataset.rowId = `${item.msg_id}:${item.path}`;
+    row.dataset.rowId = item.id != null ? String(item.id) : `${item.msg_id}:${item.path}`;
     const state = cancelling ? 'cancelling' : paused ? 'paused' : 'running';
     const percent = Math.min(100, Math.max(0, item.percent));
     row.innerHTML = `

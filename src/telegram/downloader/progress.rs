@@ -21,6 +21,7 @@ static DOWNLOAD_PROGRESS_STYLE: LazyLock<ProgressStyle> = LazyLock::new(|| {
 pub(super) struct DownloadProgress<'a> {
     pub(super) pb: &'a ProgressBar,
     pub(super) web_state: &'a Arc<ApiState>,
+    pub(super) transfer_id: u64,
     pub(super) msg_id: i32,
 }
 
@@ -39,7 +40,7 @@ pub(super) async fn report_download_progress(
     progress
         .web_state
         .download_progress(
-            progress.msg_id,
+            progress.transfer_id,
             downloaded,
             ((downloaded - start) as f64 / elapsed) as u64,
         )

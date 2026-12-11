@@ -141,6 +141,7 @@ pub struct ApiState {
     download_tx: mpsc::Sender<ChatRequest>,
     browse: Mutex<browse::SessionRef>,
     thumbnail_id: AtomicU64,
+    next_transfer_id: AtomicU64,
     paused: AtomicBool,
     last_progress_publish_ms: AtomicU64,
     /// Bumped whenever retained history changes, so clients refetch only then.
@@ -197,7 +198,7 @@ struct DashboardStats {
     /// Running total of `completed`, so publishing a snapshot never rescans
     /// the whole retained history.
     completed_bytes: u64,
-    active: BTreeMap<i32, DownloadStat>,
+    active: BTreeMap<u64, DownloadStat>,
 }
 
 impl DashboardStats {
@@ -239,6 +240,7 @@ impl DashboardStats {
 }
 
 struct DownloadStat {
+    msg_id: i32,
     file_name: String,
     path: String,
     source_name: String,
@@ -277,6 +279,7 @@ struct CompletedSnapshot {
 
 #[derive(Serialize)]
 struct DownloadSnapshot {
+    id: u64,
     msg_id: i32,
     file_name: String,
     path: String,
@@ -308,6 +311,7 @@ impl ApiState {
             download_tx,
             browse: Mutex::new(std::sync::Weak::new()),
             thumbnail_id: AtomicU64::new(now_millis()),
+            next_transfer_id: AtomicU64::new(1),
             paused: AtomicBool::new(false),
             last_progress_publish_ms: AtomicU64::new(0),
             // Distinct across restarts so reconnecting clients refetch.
@@ -416,11 +420,13 @@ impl ApiState {
         downloaded: u64,
         total: u64,
         source_name: &str,
-    ) {
+    ) -> u64 {
+        let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
         let mut stats = self.stats.lock().await;
         stats.active.insert(
-            msg_id,
+            transfer_id,
             DownloadStat {
+                msg_id,
                 file_name: path
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -434,25 +440,26 @@ impl ApiState {
         );
         drop(stats);
         self.publish().await;
+        transfer_id
     }
 
-    pub async fn download_progress(&self, msg_id: i32, downloaded: u64, speed_bps: u64) {
-        if let Some(item) = self.stats.lock().await.active.get_mut(&msg_id) {
+    pub async fn download_progress(&self, transfer_id: u64, downloaded: u64, speed_bps: u64) {
+        if let Some(item) = self.stats.lock().await.active.get_mut(&transfer_id) {
             item.downloaded = downloaded;
             item.speed_bps = speed_bps;
         }
         self.publish_progress().await;
     }
 
-    pub async fn download_finished(&self, msg_id: i32, bytes: u64, completed: bool) {
-        let item = self.stats.lock().await.active.remove(&msg_id);
+    pub async fn download_finished(&self, transfer_id: u64, bytes: u64, completed: bool) {
+        let item = self.stats.lock().await.active.remove(&transfer_id);
         if let Some(item) = item
             && completed
         {
             let _history = self.history_write.lock().await;
             let mut completed = CompletedDownload {
                 id: 0,
-                msg_id,
+                msg_id: item.msg_id,
                 file_name: item.file_name,
                 path: item.path,
                 bytes,
@@ -581,14 +588,15 @@ impl ApiState {
         let active = stats
             .active
             .iter()
-            .map(|(msg_id, item)| {
+            .map(|(transfer_id, item)| {
                 let percent = if item.total == 0 {
                     0.0
                 } else {
                     item.downloaded as f64 * 100.0 / item.total as f64
                 };
                 DownloadSnapshot {
-                    msg_id: *msg_id,
+                    id: *transfer_id,
+                    msg_id: item.msg_id,
                     file_name: item.file_name.clone(),
                     path: item.path.clone(),
                     source_name: item.source_name.clone(),

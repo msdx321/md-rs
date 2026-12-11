@@ -22,6 +22,7 @@ unsafe extern "C" {
 /// the dedup cache, and notify the web UI. The caller has already validated
 /// `actual` against the expected size.
 pub(super) async fn finalize_download(
+    transfer_id: u64,
     msg_id: i32,
     fid: &str,
     file_ids: &Arc<Mutex<HashMap<String, u64>>>,
@@ -58,7 +59,7 @@ pub(super) async fn finalize_download(
         format_byte(actual as f64),
         final_path.display()
     );
-    web_state.download_finished(msg_id, actual, true).await;
+    web_state.download_finished(transfer_id, actual, true).await;
     Ok(())
 }
 

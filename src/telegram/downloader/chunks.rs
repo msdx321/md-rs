@@ -476,6 +476,7 @@ mod tests {
         let progress = DownloadProgress {
             pb: &pb,
             web_state: &state,
+            transfer_id: 1,
             msg_id: 1,
         };
         let shutdown = Shutdown::new();
@@ -517,6 +518,7 @@ mod tests {
         let progress = DownloadProgress {
             pb: &pb,
             web_state: &state,
+            transfer_id: 1,
             msg_id: 1,
         };
         let (tx, rx) = mpsc::channel(1);
@@ -561,6 +563,7 @@ mod tests {
         let progress = DownloadProgress {
             pb: &pb,
             web_state: &state,
+            transfer_id: 1,
             msg_id: 1,
         };
         let shutdown = Shutdown::new();
@@ -601,6 +604,7 @@ mod tests {
         let progress = DownloadProgress {
             pb: &pb,
             web_state: &state,
+            transfer_id: 9,
             msg_id: 9,
         };
         let shutdown = Shutdown::new();

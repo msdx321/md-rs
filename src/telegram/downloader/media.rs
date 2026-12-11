@@ -103,10 +103,10 @@ pub(crate) async fn download_media_inner(
             trace!("msg={msg_id}: file already exists, marking complete");
             super::finalize::remember_file_id(msg_id, &fid, file_ids, web_state).await;
             let size = metadata.len();
-            web_state
+            let transfer_id = web_state
                 .download_started(msg_id, final_path, size, size, &source_name)
                 .await;
-            web_state.download_finished(msg_id, size, true).await;
+            web_state.download_finished(transfer_id, size, true).await;
             return Ok(true);
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -125,153 +125,180 @@ pub(crate) async fn download_media_inner(
         _ => 0,
     };
     let existing = resume_offset(temp_path, total, &web_state.database).await?;
-    web_state
+    let transfer_id = web_state
         .download_started(msg_id, final_path, existing, total, &source_name)
         .await;
 
-    // The database checkpoint marks a prior run as fully fetched but not yet renamed into
-    // place. Promote it directly instead of re-fetching the whole file.
-    if total > 0 && existing == total {
-        info!(
-            "msg={msg_id}: already complete, finalizing {}",
-            format_byte(total as f64)
-        );
-        finalize_download(msg_id, &fid, file_ids, &paths, total, web_state).await?;
-        return Ok(true);
-    }
-
-    if existing > 0 {
-        info!(
-            "msg={msg_id}: resuming from {} of {}",
-            format_byte(existing as f64),
-            format_byte(total as f64)
-        );
-    } else {
-        info!(
-            "msg={msg_id}: downloading {} -> {}",
-            format_byte(total as f64),
-            final_path.display()
-        );
-    }
-
-    let mut last_err = None;
-    for attempt in 0..RETRY_LIMIT {
-        if shutdown.is_cancelled() {
-            break;
-        }
-        if attempt > 0 {
-            if let Some(error) = &last_err {
-                warn!(
-                    "msg={msg_id}: retry {}/{} in {RETRY_DELAY_SECS}s after: {error:#}",
-                    attempt + 1,
-                    RETRY_LIMIT
-                );
-            }
-            if sleep_cancellable(shutdown, Duration::from_secs(RETRY_DELAY_SECS)).await {
-                break;
-            }
-        }
-
-        paths.validate_temp()?;
-        // Re-evaluate the resume offset each attempt: a failed attempt leaves
-        // the valid prefix on disk, so we only re-fetch what is missing.
-        let downloaded = if attempt == 0 {
-            existing
-        } else {
-            resume_offset(temp_path, total, &web_state.database).await?
-        };
-
-        let pb = mp.add(ProgressBar::new(total));
-        pb.set_style(progress_style());
-        pb.set_message(format!("{msg_id}"));
-        if downloaded > 0 {
-            pb.set_position(downloaded);
-        }
-
-        if total == 0 {
-            if !wait_paused(web_state, shutdown).await {
-                pb.finish_and_clear();
-                break;
-            }
-            let progress = DownloadProgress {
-                pb: &pb,
-                web_state,
+    let result: anyhow::Result<bool> = async {
+        // The database checkpoint marks a prior run as fully fetched but not yet renamed into
+        // place. Promote it directly instead of re-fetching the whole file.
+        if total > 0 && existing == total {
+            info!(
+                "msg={msg_id}: already complete, finalizing {}",
+                format_byte(total as f64)
+            );
+            finalize_download(
+                transfer_id,
                 msg_id,
-            };
-            let outcome =
-                download_unknown_size(client, &media, temp_path, &progress, shutdown).await;
-            if let Err(e) = outcome {
-                last_err = Some(e);
-                pb.finish_and_clear();
-                drop(pb);
-                if shutdown.is_cancelled() {
-                    break;
-                }
-                discard_partial(&paths, &web_state.database).await;
-                continue;
-            }
-            pb.set_position(total);
-        } else if total > downloaded {
-            let progress = DownloadProgress {
-                pb: &pb,
+                &fid,
+                file_ids,
+                &paths,
+                total,
                 web_state,
-                msg_id,
-            };
-            if let Err(e) = download_concurrent(
-                client,
-                &media,
-                temp_path,
-                downloaded..total,
-                cfg.download_connections.max(1) as u64,
-                &progress,
-                shutdown,
             )
-            .await
-            {
-                // Keep the partial file so the next attempt resumes; only the
-                // unfetched chunks need re-downloading.
-                if !shutdown.is_cancelled() {
-                    debug!(
-                        "msg={msg_id}: transfer attempt {} failed: {e:#}",
-                        attempt + 1
+            .await?;
+            return Ok(true);
+        }
+
+        if existing > 0 {
+            info!(
+                "msg={msg_id}: resuming from {} of {}",
+                format_byte(existing as f64),
+                format_byte(total as f64)
+            );
+        } else {
+            info!(
+                "msg={msg_id}: downloading {} -> {}",
+                format_byte(total as f64),
+                final_path.display()
+            );
+        }
+
+        let mut last_err = None;
+        for attempt in 0..RETRY_LIMIT {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            if attempt > 0 {
+                if let Some(error) = &last_err {
+                    warn!(
+                        "msg={msg_id}: retry {}/{} in {RETRY_DELAY_SECS}s after: {error:#}",
+                        attempt + 1,
+                        RETRY_LIMIT
                     );
                 }
-                last_err = Some(e);
-                pb.finish_and_clear();
-                drop(pb);
+                if sleep_cancellable(shutdown, Duration::from_secs(RETRY_DELAY_SECS)).await {
+                    break;
+                }
+            }
+
+            paths.validate_temp()?;
+            // Re-evaluate the resume offset each attempt: a failed attempt leaves
+            // the valid prefix on disk, so we only re-fetch what is missing.
+            let downloaded = if attempt == 0 {
+                existing
+            } else {
+                resume_offset(temp_path, total, &web_state.database).await?
+            };
+
+            let pb = mp.add(ProgressBar::new(total));
+            pb.set_style(progress_style());
+            pb.set_message(format!("{msg_id}"));
+            if downloaded > 0 {
+                pb.set_position(downloaded);
+            }
+
+            if total == 0 {
+                if !wait_paused(web_state, shutdown).await {
+                    pb.finish_and_clear();
+                    break;
+                }
+                let progress = DownloadProgress {
+                    pb: &pb,
+                    web_state,
+                    transfer_id,
+                    msg_id,
+                };
+                let outcome =
+                    download_unknown_size(client, &media, temp_path, &progress, shutdown).await;
+                if let Err(e) = outcome {
+                    last_err = Some(e);
+                    pb.finish_and_clear();
+                    drop(pb);
+                    if shutdown.is_cancelled() {
+                        break;
+                    }
+                    discard_partial(&paths, &web_state.database).await;
+                    continue;
+                }
+                pb.set_position(total);
+            } else if total > downloaded {
+                let progress = DownloadProgress {
+                    pb: &pb,
+                    web_state,
+                    transfer_id,
+                    msg_id,
+                };
+                if let Err(e) = download_concurrent(
+                    client,
+                    &media,
+                    temp_path,
+                    downloaded..total,
+                    cfg.download_connections.max(1) as u64,
+                    &progress,
+                    shutdown,
+                )
+                .await
+                {
+                    // Keep the partial file so the next attempt resumes; only the
+                    // unfetched chunks need re-downloading.
+                    if !shutdown.is_cancelled() {
+                        debug!(
+                            "msg={msg_id}: transfer attempt {} failed: {e:#}",
+                            attempt + 1
+                        );
+                    }
+                    last_err = Some(e);
+                    pb.finish_and_clear();
+                    drop(pb);
+                    continue;
+                }
+            } else {
+                pb.set_position(downloaded);
+            }
+
+            pb.finish_and_clear();
+            drop(pb);
+
+            let actual = tokio::fs::metadata(temp_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+
+            if total > 0 && actual != total {
+                debug!("msg={msg_id}: size mismatch ({actual} vs {total})");
+                discard_partial(&paths, &web_state.database).await;
+                last_err = Some(anyhow::anyhow!("size mismatch ({actual} vs {total})"));
                 continue;
             }
-        } else {
-            pb.set_position(downloaded);
+
+            finalize_download(
+                transfer_id,
+                msg_id,
+                &fid,
+                file_ids,
+                &paths,
+                actual,
+                web_state,
+            )
+            .await?;
+            return Ok(true);
         }
 
-        pb.finish_and_clear();
-        drop(pb);
-
-        let actual = tokio::fs::metadata(temp_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
-
-        if total > 0 && actual != total {
-            debug!("msg={msg_id}: size mismatch ({actual} vs {total})");
+        // On shutdown, keep the `.part` file so the download resumes next run. On a
+        // real failure (retries exhausted), delete it so we start fresh.
+        if !shutdown.is_cancelled() {
             discard_partial(&paths, &web_state.database).await;
-            last_err = Some(anyhow::anyhow!("size mismatch ({actual} vs {total})"));
-            continue;
         }
+        if shutdown.is_cancelled() {
+            return Err(anyhow::anyhow!("download interrupted"));
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("download failed")))
+    }
+    .await;
 
-        finalize_download(msg_id, &fid, file_ids, &paths, actual, web_state).await?;
-        return Ok(true);
+    if result.is_err() {
+        web_state.download_finished(transfer_id, 0, false).await;
     }
-
-    // On shutdown, keep the `.part` file so the download resumes next run. On a
-    // real failure (retries exhausted), delete it so we start fresh.
-    if !shutdown.is_cancelled() {
-        discard_partial(&paths, &web_state.database).await;
-    }
-    web_state.download_finished(msg_id, 0, false).await;
-    if shutdown.is_cancelled() {
-        return Err(anyhow::anyhow!("download interrupted"));
-    }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("download failed")))
+    result
 }
