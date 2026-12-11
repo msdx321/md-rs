@@ -1,14 +1,14 @@
 //! Compatibility for settings formerly owned by individual providers.
 use serde_yaml::Value;
 
-pub(super) fn run() -> anyhow::Result<()> {
+pub(super) fn run() -> anyhow::Result<crate::configuration::app::Config> {
     let original: Value = if std::path::Path::new("config/app.yaml").exists() {
         crate::configuration::load("config/app.yaml")?
     } else {
         Value::Null
     };
     let mut common = if original.is_null() {
-        crate::configuration::app::load_or_create()?
+        crate::configuration::app::defaults_from_env()?
     } else {
         // Do not normalize until all legacy values have been imported successfully.
         serde_yaml::from_value(original.clone())?
@@ -63,5 +63,5 @@ pub(super) fn run() -> anyhow::Result<()> {
     crate::configuration::app::FILE.save(&common)?;
     crate::configuration::telegram::FILE.load_optional()?;
     crate::configuration::jav::FILE.load_optional()?;
-    Ok(())
+    Ok(common)
 }

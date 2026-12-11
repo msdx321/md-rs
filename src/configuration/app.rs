@@ -87,12 +87,7 @@ impl Default for Config {
     }
 }
 
-pub fn load_or_create() -> anyhow::Result<Config> {
-    if let Some(config) = FILE.load_optional()? {
-        return Ok(config);
-    }
-    // Preserve existing launch settings when creating the common config.
-    // Once created, the YAML file is authoritative.
+pub fn defaults_from_env() -> anyhow::Result<Config> {
     let mut config = Config::default();
     if let Ok(host) = std::env::var("MEDIA_HOST") {
         config.host = host;
@@ -100,7 +95,6 @@ pub fn load_or_create() -> anyhow::Result<Config> {
     if let Ok(port) = std::env::var("MEDIA_PORT") {
         config.port = port.parse()?;
     }
-    FILE.save(&config)?;
     Ok(config)
 }
 

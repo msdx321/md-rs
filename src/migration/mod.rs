@@ -11,7 +11,7 @@ use std::path::Path;
 
 /// Import in one transaction before either engine starts, then install configs
 /// without overwriting existing files. Source files remain untouched.
-pub async fn run(db: &Database) -> anyhow::Result<()> {
+pub async fn run(db: &Database) -> anyhow::Result<crate::configuration::app::Config> {
     let telegram = config::discover_config("telegram", crate::configuration::TELEGRAM_FILE)?;
     let jav = config::discover_config("jav", crate::configuration::JAV_FILE)?;
     let tx = db.transaction().await?;

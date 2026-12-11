@@ -4,10 +4,8 @@ pub(crate) async fn run() -> anyhow::Result<()> {
     std::fs::create_dir_all(crate::configuration::DIRECTORY)?;
     log::debug!("Opening application database and running migrations");
     let database = crate::storage::Database::open(crate::storage::DATABASE_FILE).await?;
-    crate::migration::run(&database).await?;
+    let config = crate::migration::run(&database).await?;
     log::debug!("Database and migrations ready");
-    let config = crate::configuration::app::load_or_create()?;
-    config.validate()?;
     let (settings, updates) = tokio::sync::watch::channel(config.clone());
     anyhow::ensure!(
         !config.host.trim().is_empty(),
