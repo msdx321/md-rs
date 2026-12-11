@@ -120,11 +120,19 @@ pub(super) async fn preallocate(file: &tokio::fs::File, size: u64) -> anyhow::Re
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
-        let fd = file.as_raw_fd();
+        // Duplicate the handle so aborting the task cannot close the descriptor
+        // while `posix_fallocate` is still running on the blocking pool.
+        let Ok(owned) = file.try_clone().await else {
+            file.set_len(size).await?;
+            return Ok(());
+        };
+        let owned = owned.into_std().await;
         let len = i64::try_from(size)?;
         // posix_fallocate is a blocking syscall; run it off the async thread.
-        let rc =
-            tokio::task::spawn_blocking(move || unsafe { posix_fallocate(fd, 0, len) }).await?;
+        let rc = tokio::task::spawn_blocking(move || unsafe {
+            posix_fallocate(owned.as_raw_fd(), 0, len)
+        })
+        .await?;
         if rc != 0 {
             // ENOTSUP (e.g. over NFS) / EDQUOT / etc.: fall back to a sparse truncate.
             file.set_len(size).await?;
