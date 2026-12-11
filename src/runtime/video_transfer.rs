@@ -141,17 +141,9 @@ pub(crate) async fn write_body<F: Future<Output = ()>>(
                 Some(next) => Ok(next),
                 None => {
                     file.flush().await?;
-                    // A state change cancels the pending read. Nothing is lost:
-                    // whatever was not written yet is simply re-requested from
-                    // the new file length.
                     tokio::select! {
                         biased;
-                        changed = changes.changed() => {
-                            if changed.is_err() {
-                                return Ok(false);
-                            }
-                            continue;
-                        }
+                        _ = tasks.stopped(id) => return Ok(false),
                         result = tokio::time::timeout(Duration::from_secs(60), stream.next()) => result,
                     }
                 }
