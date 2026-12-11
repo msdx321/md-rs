@@ -185,12 +185,7 @@ async fn finish_stopped(ctx: &AppCtx, card: &VideoCard) -> TaskState {
         }
     });
     if ctx.transfers.control(&card.id) == TaskState::Cancelled {
-        let task = ctx.transfers.task(&card.id);
-        let path = task
-            .filter(|task| !task.path.is_empty())
-            .map(|task| PathBuf::from(task.path))
-            .unwrap_or_else(|| output_path(&ctx.config().save_path, &card.id, &card.title));
-        let _ = tokio::fs::remove_file(part_path(&path)).await;
+        discard_partial(ctx, &card.id, &card.title).await;
         ctx.transfers.update_task(&card.id, |task| {
             task.state = TaskState::Cancelled;
             task.phase = "cancelled".into();
@@ -201,6 +196,42 @@ async fn finish_stopped(ctx: &AppCtx, card: &VideoCard) -> TaskState {
     } else {
         TaskState::Paused
     }
+}
+
+/// Cancel a task and discard its partial once no worker owns it. A paused or
+/// queued task has no worker left to run `finish_stopped`, so this job does.
+pub(crate) fn cancel(ctx: &Arc<AppCtx>, id: &str) -> bool {
+    let Some(job) = ctx.transfers.jobs.enter() else {
+        return false;
+    };
+    if !ctx.transfers.cancel_task(id) {
+        return false;
+    }
+    let owner = Arc::clone(ctx);
+    let job_id = id.to_string();
+    tokio::spawn(async move {
+        let _job = job;
+        let _lease = owner.transfers.discard_lease(&job_id).await;
+        let title = owner
+            .transfers
+            .task(&job_id)
+            .map(|task| task.title)
+            .unwrap_or_default();
+        discard_partial(&owner, &job_id, &title).await;
+        owner.transfers.end_discard(&job_id);
+    });
+    true
+}
+
+async fn discard_partial(ctx: &AppCtx, id: &str, title: &str) {
+    let path = ctx
+        .transfers
+        .task(id)
+        .filter(|task| !task.path.is_empty())
+        .map(|task| PathBuf::from(task.path))
+        .unwrap_or_else(|| output_path(&ctx.config().save_path, id, title));
+    let _ = tokio::fs::remove_file(part_path(&path)).await;
+    let _ = tokio::fs::remove_file(source_path(&path)).await;
 }
 
 fn output_path(save_path: &Path, id: &str, title: &str) -> PathBuf {

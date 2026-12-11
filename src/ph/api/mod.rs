@@ -381,7 +381,7 @@ async fn cancel_task(
     ctx.transfers
         .task(&id)
         .ok_or_else(|| ApiError::not_found("no such task"))?;
-    if !ctx.transfers.stop_task(&id, true) {
+    if !crate::ph::downloader::cancel(&ctx, &id) {
         return Err(ApiError::bad_request(
             "task is finalizing or already finished; cancellation rejected",
         ));

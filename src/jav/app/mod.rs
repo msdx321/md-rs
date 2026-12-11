@@ -48,7 +48,16 @@ pub struct TaskInfo {
     pub speed_kbps: f64,
     pub message: String,
     pub path: String,
+    #[serde(skip)]
+    pub(crate) segment_roots: Option<SegmentRoots>,
     pub updated_at: String,
+}
+
+/// Keep partial segments reachable if the user changes directories while paused.
+#[derive(Debug, Clone)]
+pub(crate) struct SegmentRoots {
+    pub temp: std::path::PathBuf,
+    pub save: std::path::PathBuf,
 }
 
 impl TaskInfo {
@@ -67,6 +76,7 @@ impl TaskInfo {
             speed_kbps: 0.0,
             message: String::new(),
             path: String::new(),
+            segment_roots: None,
             updated_at: now_rfc3339(),
         }
     }
@@ -117,6 +127,9 @@ struct TaskRegistry {
     tasks: HashMap<String, TaskInfo>,
     requests: HashMap<String, RequestState>,
     committing: HashSet<String>,
+    /// Cancelled tasks whose segments are not yet discarded. Retries wait so
+    /// they cannot adopt, or lose, segments the cancellation still owns.
+    discarding: HashSet<String>,
 }
 
 impl TaskRegistry {
@@ -549,6 +562,7 @@ impl AppCtx {
                 let mut registry = self.tasks.lock().expect("task lock poisoned");
                 if self.jobs.is_closed()
                     || registry.committing.contains(&info.id)
+                    || registry.discarding.contains(&info.id)
                     || registry
                         .requests
                         .get(&info.id)
@@ -581,7 +595,10 @@ impl AppCtx {
     /// Accept one restart without changing the old owner's stop signal.
     pub fn request_resume(&self, id: &str) -> Option<(TaskInfo, DownloadRequest)> {
         let mut registry = self.tasks.lock().expect("task lock poisoned");
-        if self.jobs.is_closed() || registry.committing.contains(id) {
+        if self.jobs.is_closed()
+            || registry.committing.contains(id)
+            || registry.discarding.contains(id)
+        {
             return None;
         }
         let mut task = registry.tasks.get(id)?.clone();
@@ -614,6 +631,16 @@ impl AppCtx {
 
     /// User stops invalidate queued submissions and pending restarts atomically.
     pub fn stop_task(&self, id: &str, cancel: bool) -> bool {
+        self.stop(id, cancel, false)
+    }
+
+    /// Cancel and hold off retries until the caller discards the segments;
+    /// pair with [`Self::discard_lease`] and [`Self::end_discard`].
+    pub fn cancel_task(&self, id: &str) -> bool {
+        self.stop(id, true, true)
+    }
+
+    fn stop(&self, id: &str, cancel: bool, discard: bool) -> bool {
         let updated = {
             let mut registry = self.tasks.lock().expect("task lock poisoned");
             if registry.committing.contains(id) {
@@ -657,11 +684,41 @@ impl AppCtx {
             task.updated_at = now_rfc3339();
             let updated = task.clone();
             registry.requests.remove(id);
+            if discard {
+                registry.discarding.insert(id.to_string());
+            }
             updated
         };
         self.publish(&updated);
         self.downloads.notify();
         true
+    }
+
+    /// Own `id` once any current worker has unwound. Capacity is ignored:
+    /// discarding segments must not wait behind other downloads.
+    pub async fn discard_lease(&self, id: &str) -> DownloadSlot {
+        self.downloads
+            .acquire(Some(id), || Some(usize::MAX), pending())
+            .await
+            .expect("unbounded admission without a stop signal")
+    }
+
+    /// Re-admit retries and settle a cancellation no worker finished.
+    pub fn end_discard(&self, id: &str) {
+        let mut registry = self.tasks.lock().expect("task lock poisoned");
+        registry.discarding.remove(id);
+        if let Some(task) = registry.tasks.get_mut(id)
+            && task.state == TaskState::Cancelled
+        {
+            task.segment_roots = None;
+            task.phase = "cancelled".into();
+            task.message = "cancelled".into();
+            task.speed_kbps = 0.0;
+            task.updated_at = now_rfc3339();
+            self.publish(task);
+        }
+        drop(registry);
+        self.downloads.notify();
     }
 
     /// Linearization point shared with user stops, before cleanup or persistence.
@@ -766,6 +823,7 @@ impl AppCtx {
     pub fn drop_task(&self, id: &str) -> bool {
         let mut registry = self.tasks.lock().expect("task lock poisoned");
         if registry.committing.contains(id)
+            || registry.discarding.contains(id)
             || registry
                 .tasks
                 .get(id)

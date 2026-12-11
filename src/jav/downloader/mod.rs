@@ -43,7 +43,8 @@ pub async fn download_video(ctx: Arc<AppCtx>, card: VideoCard, request: Download
     let Some(_slot) = ctx.download_slot(&id, &request).await else {
         return;
     };
-    let cfg = ctx.config();
+    let mut cfg = ctx.config();
+    let mut legacy_segment_root = cfg.save_path.clone();
     let fetch = ctx.fetcher();
 
     let mut started = false;
@@ -52,6 +53,15 @@ pub async fn download_video(ctx: Arc<AppCtx>, card: VideoCard, request: Download
             return;
         }
         started = true;
+        if let Some(roots) = &t.segment_roots {
+            cfg.temp_path.clone_from(&roots.temp);
+            legacy_segment_root.clone_from(&roots.save);
+        } else {
+            t.segment_roots = Some(crate::jav::app::SegmentRoots {
+                temp: cfg.temp_path.clone(),
+                save: cfg.save_path.clone(),
+            });
+        }
         t.state = TaskState::Running;
         t.phase = "resolving".into();
         t.title = card.title.clone();
@@ -150,7 +160,9 @@ pub async fn download_video(ctx: Arc<AppCtx>, card: VideoCard, request: Download
         return;
     }
 
-    if let Err(e) = migrate_segments(&save_path.join(format!("temp_{id}")), &temp_dir).await {
+    if let Err(e) =
+        migrate_segments(&legacy_segment_root.join(format!("temp_{id}")), &temp_dir).await
+    {
         finish_failed(
             &ctx,
             &cfg,
@@ -253,7 +265,7 @@ async fn finish_stopped(ctx: &AppCtx, cfg: &crate::jav::config::Config, id: &str
         }
     });
     if control(ctx, id) == TaskState::Cancelled {
-        let _ = tokio::fs::remove_dir_all(cfg.temp_path.join(format!("temp_{id}"))).await;
+        discard_segments(ctx, cfg, id).await;
         ctx.update_task(id, |task| {
             task.state = TaskState::Cancelled;
             task.phase = "cancelled".into();
@@ -263,6 +275,47 @@ async fn finish_stopped(ctx: &AppCtx, cfg: &crate::jav::config::Config, id: &str
         return true;
     }
     paused
+}
+
+/// Cancel a task and discard its segments once no worker owns it. A paused or
+/// queued task has no worker left to run `finish_stopped`, so this job does.
+pub fn cancel(ctx: &Arc<AppCtx>, id: &str) -> bool {
+    let Some(job) = ctx.jobs.enter() else {
+        return false;
+    };
+    if !ctx.cancel_task(id) {
+        return false;
+    }
+    let owner = Arc::clone(ctx);
+    let job_id = id.to_string();
+    tokio::spawn(async move {
+        let _job = job;
+        let _lease = owner.discard_lease(&job_id).await;
+        discard_segments(&owner, &owner.config(), &job_id).await;
+        owner.end_discard(&job_id);
+    });
+    true
+}
+
+/// Remove the segment cache, including the legacy one a retry would migrate.
+async fn discard_segments(ctx: &AppCtx, cfg: &crate::jav::config::Config, id: &str) {
+    let roots = ctx.task(id).and_then(|task| task.segment_roots);
+    let directories = roots
+        .as_ref()
+        .map_or([&cfg.temp_path, &cfg.save_path], |roots| {
+            [&roots.temp, &roots.save]
+        });
+    for root in directories {
+        let directory = root.join(format!("temp_{id}"));
+        if let Err(error) = tokio::fs::remove_dir_all(&directory).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!(
+                "cannot clean segment directory {}: {error}",
+                directory.display()
+            );
+        }
+    }
 }
 
 /// Adopt segment files from older versions, including across Docker mounts.
@@ -383,19 +436,7 @@ async fn finish_failed(
     }
     log::error!("[{}] download failed: {message}", card.id);
     // Clean before publishing Failed: a retry must not race with deletion.
-    for directory in [
-        cfg.temp_path.join(format!("temp_{}", card.id)),
-        cfg.save_path.join(format!("temp_{}", card.id)),
-    ] {
-        if let Err(error) = tokio::fs::remove_dir_all(&directory).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            log::warn!(
-                "cannot clean failed download {}: {error}",
-                directory.display()
-            );
-        }
-    }
+    discard_segments(ctx, cfg, &card.id).await;
     // Direct downloads from current and older versions use a title-based .part file.
     match tokio::fs::read_dir(&cfg.save_path).await {
         Ok(mut entries) => {

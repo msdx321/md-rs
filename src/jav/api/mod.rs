@@ -345,7 +345,7 @@ async fn cancel_task(
 ) -> ApiResult<Json<Value>> {
     ctx.task(&id)
         .ok_or_else(|| ApiError::not_found("no such task"))?;
-    if !ctx.stop_task(&id, true) {
+    if !crate::jav::downloader::cancel(&ctx, &id) {
         return Err(ApiError::bad_request(
             "task is finalizing or already finished; cancellation rejected",
         ));
@@ -366,9 +366,7 @@ async fn dismiss_task(
             "cancel the task before dismissing it",
         )),
         Some(_) if ctx.drop_task(&id) => Ok(Json(json!({ "status": "dismissed", "id": id }))),
-        Some(_) => Err(ApiError::bad_request(
-            "cancel the task before dismissing it",
-        )),
+        Some(_) => Err(ApiError::bad_request("task cleanup is still in progress")),
         None => Err(ApiError::not_found("no such task")),
     }
 }

@@ -78,6 +78,9 @@ struct TaskRegistry {
     tasks: HashMap<String, TaskInfo>,
     committing: HashSet<String>,
     pausing: HashSet<String>,
+    /// Cancelled tasks whose partial files are not yet discarded. Retries wait
+    /// so they cannot adopt, or lose, bytes the cancellation still owns.
+    discarding: HashSet<String>,
 }
 
 pub struct VideoTasks {
@@ -256,7 +259,7 @@ impl VideoTasks {
         self.downloads
             .while_idle(&id, || {
                 let mut guard = self.tasks.lock().expect("task lock poisoned");
-                if self.jobs.is_closed() {
+                if self.jobs.is_closed() || guard.discarding.contains(&info.id) {
                     return false;
                 }
                 if let Some(existing) = guard.tasks.get(&info.id)
@@ -320,10 +323,11 @@ impl VideoTasks {
             .downloads
             .while_idle(id, || {
                 let mut registry = self.tasks.lock().expect("task lock poisoned");
-                if registry
-                    .tasks
-                    .get(id)
-                    .is_none_or(|task| !task.is_terminal())
+                if registry.discarding.contains(id)
+                    || registry
+                        .tasks
+                        .get(id)
+                        .is_none_or(|task| !task.is_terminal())
                 {
                     return false;
                 }
@@ -340,6 +344,16 @@ impl VideoTasks {
     /// Preserve p91's Running/pausing unwind contract while serializing stops
     /// against irreversible publication and history commits.
     pub fn stop_task(&self, id: &str, cancel: bool) -> bool {
+        self.stop(id, cancel, false)
+    }
+
+    /// Cancel and hold off retries until the caller discards the partials;
+    /// pair with [`Self::discard_lease`] and [`Self::end_discard`].
+    pub fn cancel_task(&self, id: &str) -> bool {
+        self.stop(id, true, true)
+    }
+
+    fn stop(&self, id: &str, cancel: bool, discard: bool) -> bool {
         let mut registry = self.tasks.lock().expect("task lock poisoned");
         if registry.committing.contains(id) {
             return false;
@@ -379,12 +393,42 @@ impl VideoTasks {
         self.publish(task);
         if cancel {
             registry.pausing.remove(id);
+            if discard {
+                registry.discarding.insert(id.to_string());
+            }
         } else {
             registry.pausing.insert(id.to_string());
         }
         drop(registry);
         self.downloads.notify();
         true
+    }
+
+    /// Own `id` once any current worker has unwound. Capacity is ignored:
+    /// discarding a partial must not wait behind other downloads.
+    pub async fn discard_lease(&self, id: &str) -> DownloadSlot {
+        self.downloads
+            .acquire(Some(id), || Some(usize::MAX), pending())
+            .await
+            .expect("unbounded admission without a stop signal")
+    }
+
+    /// Re-admit retries and settle a cancellation no worker finished.
+    pub fn end_discard(&self, id: &str) {
+        let mut registry = self.tasks.lock().expect("task lock poisoned");
+        registry.discarding.remove(id);
+        if let Some(task) = registry.tasks.get_mut(id)
+            && task.state == TaskState::Cancelled
+            && task.phase == "cancelling"
+        {
+            task.phase = "cancelled".into();
+            task.message = "cancelled".into();
+            task.speed_kbps = 0.0;
+            task.updated_at = now_rfc3339();
+            self.publish(task);
+        }
+        drop(registry);
+        self.downloads.notify();
     }
 
     pub(crate) fn begin_terminal_commit(&self, id: &str) -> bool {
@@ -418,6 +462,7 @@ impl VideoTasks {
             tasks,
             committing,
             pausing,
+            ..
         } = &mut *registry;
         for (id, task) in tasks {
             if !committing.contains(id)

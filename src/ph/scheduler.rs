@@ -373,13 +373,13 @@ pub async fn run_daily(ctx: Arc<AppCtx>, trigger: &str) -> anyhow::Result<DailyR
 }
 
 /// Ask every in-flight download to stop and clean up.
-pub fn cancel_active(ctx: &AppCtx) -> usize {
+pub fn cancel_active(ctx: &Arc<AppCtx>) -> usize {
     ctx.request_daily_cancel();
     ctx.transfers
         .tasks()
         .into_iter()
         .filter(|task| {
-            let accepted = ctx.transfers.stop_task(&task.id, true);
+            let accepted = crate::ph::downloader::cancel(ctx, &task.id);
             !accepted && matches!(task.state, TaskState::Running | TaskState::Queued)
         })
         .count()
