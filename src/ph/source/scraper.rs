@@ -506,7 +506,7 @@ pub async fn fetch_popular(
     let matcher = cfg.title_matcher()?;
     let url = cfg.popular_url(page);
     let referer = format!("{}/", cfg.site_base.trim_end_matches('/'));
-    let mut html = session
+    let (mut html, mut revision) = session
         .ensure_text(&url, &referer, fetch)
         .await
         .with_context(|| format!("failed to fetch {url}"))?;
@@ -519,16 +519,16 @@ pub async fn fetch_popular(
     {
         log::warn!("Pornhub listing is signed out; logging in again");
         session
-            .relogin(fetch)
+            .relogin(fetch, revision)
             .await
             .with_context(|| "Pornhub session expired and re-login failed")?;
-        html = session
+        (html, revision) = session
             .ensure_text(&url, &referer, fetch)
             .await
             .with_context(|| format!("failed to fetch {url} after re-login"))?;
     }
     let logged_in = parse_logged_in(&html);
-    session.observe_login(fetch, logged_in)?;
+    session.observe_login(fetch, revision, logged_in).await?;
     anyhow::ensure!(
         logged_in != Some(false) || cfg.account().is_none() || cfg.request_cookie().is_some(),
         "Pornhub listing is still signed out after re-login"

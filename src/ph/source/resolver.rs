@@ -37,7 +37,7 @@ pub async fn resolve(
     card: &VideoCard,
 ) -> anyhow::Result<ResolvedVideo> {
     let referer = site_referer(cfg);
-    session
+    let mut revision = session
         .ensure(&cfg.popular_url(1), &referer, fetch)
         .await
         .map_err(|error| anyhow::anyhow!("cannot establish a Pornhub session: {error:#}"))?;
@@ -50,7 +50,9 @@ pub async fn resolve(
 
     for attempt in 0..2 {
         let page = scraper::fetch_video_page(fetch, &video_url).await?;
-        session.observe_login(fetch, page.logged_in)?;
+        session
+            .observe_login(fetch, revision, page.logged_in)
+            .await?;
         if !vid_matches(card, &page) {
             anyhow::bail!(
                 "the site returned a different video for {} — the session cookie may be rejected",
@@ -64,7 +66,7 @@ pub async fn resolve(
             && attempt == 0
         {
             log::warn!("[{}] video page is signed out; logging in again", card.id);
-            session.relogin(fetch).await?;
+            revision = session.relogin(fetch, revision).await?;
             continue;
         }
         anyhow::ensure!(

@@ -248,8 +248,9 @@ struct SessionGeneration {
     jar: Arc<wreq::cookie::Jar>,
     warmed: AtomicBool,
     logged_in: AtomicBool,
-    /// Serialises the login exchange so concurrent workers share one attempt.
-    login: tokio::sync::Mutex<()>,
+    /// Identifies the login attempt under which a page was requested.
+    /// Holding this lock also serializes exchanges for the same cookie jar.
+    login_revision: tokio::sync::Mutex<u64>,
     credentials: Option<(String, String)>,
     login_error: Mutex<Option<String>>,
     site_base: String,
@@ -262,7 +263,7 @@ impl Session {
                 jar: Arc::new(wreq::cookie::Jar::default()),
                 warmed: AtomicBool::new(false),
                 logged_in: AtomicBool::new(false),
-                login: tokio::sync::Mutex::new(()),
+                login_revision: tokio::sync::Mutex::new(0),
                 credentials: None,
                 login_error: Mutex::new(None),
                 site_base: String::new(),
@@ -318,7 +319,7 @@ impl Session {
             jar,
             warmed: AtomicBool::new(false),
             logged_in: AtomicBool::new(false),
-            login: tokio::sync::Mutex::new(()),
+            login_revision: tokio::sync::Mutex::new(0),
             credentials,
             login_error: Mutex::new(None),
             site_base: site.trim_end_matches('/').to_string(),
@@ -365,9 +366,17 @@ impl Session {
     }
 
     /// Page observations belong to the credentials used to fetch that page.
-    pub fn observe_login(&self, fetch: &Fetcher, logged_in: Option<bool>) -> anyhow::Result<()> {
+    pub async fn observe_login(
+        &self,
+        fetch: &Fetcher,
+        revision: u64,
+        logged_in: Option<bool>,
+    ) -> anyhow::Result<()> {
+        let current = fetch.generation.login_revision.lock().await;
         fetch.check_current()?;
-        if let Some(logged_in) = logged_in {
+        if *current == revision
+            && let Some(logged_in) = logged_in
+        {
             fetch
                 .generation
                 .logged_in
@@ -378,22 +387,20 @@ impl Session {
 
     /// Wake a cold session and perform the account login when one is configured.
     /// Concurrent callers within one generation share a single attempt.
-    pub async fn ensure(&self, url: &str, referer: &str, fetch: &Fetcher) -> anyhow::Result<()> {
+    pub async fn ensure(&self, url: &str, referer: &str, fetch: &Fetcher) -> anyhow::Result<u64> {
         fetch.check_current()?;
         let generation = &fetch.generation;
-        let _guard = generation.login.lock().await;
+        let mut revision = generation.login_revision.lock().await;
         fetch.check_current()?;
         if generation.warmed.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(*revision);
         }
-        if generation.credentials.is_some()
-            && let Err(error) = self.login_locked(generation, fetch).await
-        {
-            Self::record_login_error(generation, &error);
-            return Err(error);
+        if generation.credentials.is_some() {
+            self.login_locked(generation, fetch, &mut revision).await?;
         }
         fetch.text(url, Some(referer)).await?;
-        self.mark_warm(fetch)
+        self.mark_warm(fetch)?;
+        Ok(*revision)
     }
 
     /// Wake a cold session and return the requested page's HTML. The listing
@@ -403,45 +410,50 @@ impl Session {
         url: &str,
         referer: &str,
         fetch: &Fetcher,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<(String, u64)> {
         fetch.check_current()?;
         let generation = &fetch.generation;
-        let _guard = generation.login.lock().await;
+        let mut revision = generation.login_revision.lock().await;
         fetch.check_current()?;
-        if !generation.warmed.load(Ordering::Acquire)
-            && generation.credentials.is_some()
-            && let Err(error) = self.login_locked(generation, fetch).await
-        {
-            Self::record_login_error(generation, &error);
-            return Err(error);
+        if !generation.warmed.load(Ordering::Acquire) && generation.credentials.is_some() {
+            self.login_locked(generation, fetch, &mut revision).await?;
         }
         let html = fetch.text(url, Some(referer)).await?;
         self.mark_warm(fetch)?;
-        Ok(html)
+        Ok((html, *revision))
     }
 
     /// Re-run the login exchange after a page reports a signed-out session.
-    pub async fn relogin(&self, fetch: &Fetcher) -> anyhow::Result<()> {
+    pub async fn relogin(&self, fetch: &Fetcher, observed: u64) -> anyhow::Result<u64> {
         fetch.check_current()?;
         let generation = &fetch.generation;
-        let _guard = generation.login.lock().await;
+        let mut revision = generation.login_revision.lock().await;
         fetch.check_current()?;
+        if *revision != observed {
+            if let Some(error) = generation
+                .login_error
+                .lock()
+                .expect("login error lock poisoned")
+                .as_ref()
+            {
+                anyhow::bail!("{error}");
+            }
+            return Ok(*revision);
+        }
         if generation.credentials.is_none() {
-            return Ok(());
+            return Ok(*revision);
         }
         generation.logged_in.store(false, Ordering::Release);
         generation.warmed.store(false, Ordering::Release);
-        if let Err(error) = self.login_locked(generation, fetch).await {
-            Self::record_login_error(generation, &error);
-            return Err(error);
-        }
-        Ok(())
+        self.login_locked(generation, fetch, &mut revision).await?;
+        Ok(*revision)
     }
 
     async fn login_locked(
         &self,
         generation: &SessionGeneration,
         fetch: &Fetcher,
+        revision: &mut u64,
     ) -> anyhow::Result<()> {
         if generation.logged_in.load(Ordering::Acquire) {
             return Ok(());
@@ -451,7 +463,27 @@ impl Session {
         else {
             return Ok(());
         };
-        let site = &generation.site_base;
+        let result = Self::authenticate(&generation.site_base, username, password, fetch).await;
+        *revision += 1;
+        if let Err(error) = &result {
+            Self::record_login_error(generation, error);
+        } else {
+            generation.logged_in.store(true, Ordering::Release);
+            *generation
+                .login_error
+                .lock()
+                .expect("login error lock poisoned") = None;
+            log::info!("Pornhub account login succeeded");
+        }
+        result
+    }
+
+    async fn authenticate(
+        site: &str,
+        username: &str,
+        password: &str,
+        fetch: &Fetcher,
+    ) -> anyhow::Result<()> {
         let login_page = format!("{site}/login");
         let html = fetch
             .text(&login_page, Some(&format!("{site}/")))
@@ -462,8 +494,8 @@ impl Session {
         })?;
         let authenticate = format!("{site}/front/authenticate");
         let fields = [
-            ("email", username.clone()),
-            ("password", password.clone()),
+            ("email", username.to_owned()),
+            ("password", password.to_owned()),
             ("token", form.token.clone()),
             ("redirect", form.redirect.clone()),
             ("from", form.from.clone()),
@@ -519,12 +551,6 @@ impl Session {
             .or_else(|_| url::Url::parse(&format!("{site}/")).and_then(|base| base.join(&redirect)))
             .map_err(|error| anyhow::anyhow!("invalid Pornhub login redirect: {error}"))?;
         fetch.text(redirect.as_str(), Some(&login_page)).await?;
-        generation.logged_in.store(true, Ordering::Release);
-        *generation
-            .login_error
-            .lock()
-            .expect("login error lock poisoned") = None;
-        log::info!("Pornhub account login succeeded");
         Ok(())
     }
 
