@@ -567,6 +567,19 @@ mod tests {
         tokio::fs::create_dir_all(&output).await.unwrap();
         let part = output.join("fixture - fixture.mp4.part");
         tokio::fs::write(&part, b"abc").await.unwrap();
+        // Mark the prefix as the same standard-quality file the media reply proves.
+        let source = serde_json::json!({
+            "hd": false,
+            "url_sha256": crate::p91::downloader::url_sha256(&format!("{}/media.mp4", server.url)),
+            "total": 9,
+            "etag": "\"fixture\"",
+        });
+        tokio::fs::write(
+            output.join("fixture - fixture.mp4.part.source"),
+            source.to_string(),
+        )
+        .await
+        .unwrap();
         let mut task = TaskInfo::new(&card.id, &card.url);
         task.title = card.title.clone();
         assert!(ctx.transfers.register_task(task));
@@ -585,7 +598,7 @@ mod tests {
         )));
         let media = server.next().await;
         assert!(media.head.to_ascii_lowercase().contains("range: bytes=3-"));
-        let held = media.respond(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-8/9\r\nContent-Length: 6\r\n\r\ndef".to_vec());
+        let held = media.respond(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-8/9\r\nETag: \"fixture\"\r\nContent-Length: 6\r\n\r\ndef".to_vec());
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while tokio::fs::metadata(&part).await.unwrap().len() != 6 {
                 tokio::task::yield_now().await;

@@ -152,6 +152,7 @@ pub(crate) async fn download_video_with(
         &fetch,
         &id,
         &resolved.source_url,
+        resolved.hd,
         &origin,
         &final_path,
     )
@@ -212,6 +213,125 @@ fn part_path(final_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+fn source_path(final_path: &Path) -> PathBuf {
+    let mut name = part_path(final_path).into_os_string();
+    name.push(".source");
+    PathBuf::from(name)
+}
+
+/// What the bytes in a `.part` file came from. HD and standard share one
+/// output name, and a replaced file can keep its quality and length, so a
+/// partial is reused only with proof: the same quality, effective URL, total
+/// length and strong entity tag. Resources may differ only by query, so the
+/// whole URL counts; a refreshed signed URL therefore restarts the transfer.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct PartialSource {
+    hd: bool,
+    /// SHA-256 of the effective URL, so signed URLs are never written to disk.
+    url_sha256: String,
+    total: u64,
+    etag: String,
+}
+
+impl PartialSource {
+    /// The identity a reply proves, or `None` when it cannot prove one.
+    fn of(response: &wreq::Response, hd: bool, total: Option<u64>) -> Option<Self> {
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .filter(|tag| is_strong_etag(tag))?;
+        Some(Self {
+            hd,
+            url_sha256: url_sha256(&response.uri().to_string())?,
+            total: total?,
+            etag: etag.to_owned(),
+        })
+    }
+
+    /// True unless a ranged reply fails to prove it continues this file.
+    fn continues(&self, response: &wreq::Response, offset: u64) -> bool {
+        let total = match response.status() {
+            wreq::StatusCode::PARTIAL_CONTENT => video_transfer::content_total(response, offset),
+            wreq::StatusCode::RANGE_NOT_SATISFIABLE => response
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes */"))
+                .and_then(|v| v.parse::<u64>().ok()),
+            // A full reply restarts the partial instead of appending to it.
+            _ => return true,
+        };
+        Self::of(response, self.hd, total).as_ref() == Some(self)
+    }
+}
+
+/// Hex SHA-256 of a normalized URL, query included.
+pub(crate) fn url_sha256(url: &str) -> Option<String> {
+    use sha2::Digest;
+    let url = url::Url::parse(url).ok()?;
+    Some(
+        sha2::Sha256::digest(url.as_str().as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+/// RFC 9110 `opaque-tag`: quoted `etagc` characters. Weak tags (`W/"…"`)
+/// promise only equivalent content, not equal bytes, so they cannot prove a
+/// byte range continues.
+fn is_strong_etag(tag: &str) -> bool {
+    tag.len() >= 2
+        && tag.starts_with('"')
+        && tag.ends_with('"')
+        && tag[1..tag.len() - 1]
+            .bytes()
+            .all(|byte| byte == 0x21 || (0x23..=0x7e).contains(&byte) || byte >= 0x80)
+}
+
+/// The partial's length and recorded source, if it may be resumed. Partials
+/// without a source predate the check and are ambiguous, so they restart.
+async fn reusable_partial(
+    final_path: &Path,
+    hd: bool,
+) -> anyhow::Result<Option<(u64, PartialSource)>> {
+    let offset = match tokio::fs::metadata(part_path(final_path)).await {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if offset == 0 {
+        return Ok(None);
+    }
+    Ok(tokio::fs::read(source_path(final_path))
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<PartialSource>(&bytes).ok())
+        .filter(|source| source.hd == hd && offset <= source.total)
+        .map(|source| (offset, source)))
+}
+
+/// Empty the partial before recording its new source, so a crash can never
+/// pair the new identity with old bytes. Without a provable source the new
+/// partial is not resumable.
+async fn restart_partial(final_path: &Path, source: Option<PartialSource>) -> anyhow::Result<()> {
+    let recorded = source_path(final_path);
+    if let Err(error) = tokio::fs::remove_file(&recorded).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    tokio::fs::File::create(part_path(final_path))
+        .await?
+        .sync_all()
+        .await?;
+    if let Some(source) = source {
+        tokio::fs::write(recorded, serde_json::to_vec(&source)?).await?;
+    }
+    Ok(())
+}
+
 async fn existing_output(path: &Path) -> Option<(PathBuf, u64)> {
     let metadata = tokio::fs::metadata(path).await.ok()?;
     (metadata.is_file() && metadata.len() > 0).then(|| (path.to_path_buf(), metadata.len()))
@@ -223,20 +343,30 @@ async fn download_file(
     fetch: &Fetcher,
     id: &str,
     source_url: &str,
+    hd: bool,
     origin: &str,
     final_path: &Path,
 ) -> anyhow::Result<Outcome> {
     let part = part_path(final_path);
-    let mut offset = tokio::fs::metadata(&part)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-
-    let response = tokio::select! {
-        biased;
-        state = ctx.transfers.stopped(id) => return Ok(video_transfer::stopped_outcome(state)),
-        response = fetch.media_response(source_url, origin, (offset > 0).then_some((offset, None))) => response?,
+    let mut partial = reusable_partial(final_path, hd).await?;
+    let response = loop {
+        let offset = partial.as_ref().map_or(0, |(offset, _)| *offset);
+        let response = tokio::select! {
+            biased;
+            state = ctx.transfers.stopped(id) => return Ok(video_transfer::stopped_outcome(state)),
+            response = fetch.media_response(source_url, origin, (offset > 0).then_some((offset, None))) => response?,
+        };
+        if partial
+            .as_ref()
+            .is_some_and(|(offset, source)| !source.continues(&response, *offset))
+        {
+            log::info!("[{id}] partial file belongs to another source file; restarting");
+            partial = None;
+            continue;
+        }
+        break response;
     };
+    let mut offset = partial.as_ref().map_or(0, |(offset, _)| *offset);
     let status = response.status();
     if status == wreq::StatusCode::RANGE_NOT_SATISFIABLE {
         let complete = response
@@ -253,6 +383,7 @@ async fn download_file(
             return Ok(video_transfer::stopped_outcome(ctx.transfers.control(id)));
         }
         tokio::fs::rename(&part, final_path).await?;
+        let _ = tokio::fs::remove_file(source_path(final_path)).await;
         return Ok(Outcome::Done);
     }
     if status == wreq::StatusCode::PARTIAL_CONTENT {
@@ -274,6 +405,9 @@ async fn download_file(
         offset = 0;
     }
     let total = video_transfer::content_total(&response, offset);
+    if !resuming {
+        restart_partial(final_path, PartialSource::of(&response, hd, total)).await?;
+    }
     log::debug!(
         "[{id}] transfer starting status={} offset={offset} total={} resuming={resuming}",
         status.as_u16(),
@@ -333,6 +467,7 @@ async fn download_file(
                 return Ok(video_transfer::stopped_outcome(ctx.transfers.control(id)));
             }
             tokio::fs::rename(&part, final_path).await?;
+            let _ = tokio::fs::remove_file(source_path(final_path)).await;
             Outcome::Done
         }
     };
@@ -463,8 +598,21 @@ mod tests {
                     String::new(),
                     ctx.session(),
                 );
-                download_file(&ctx, &fetch, "test", &url, &url, &path).await
+                download_file(&ctx, &fetch, "test", &url, false, &url, &path).await
             })
+        }
+
+        /// Record the source that a fixture's ranged replies prove to continue.
+        async fn record_source(path: &Path, url: &str, total: u64) {
+            let source = PartialSource {
+                hd: false,
+                url_sha256: url_sha256(url).unwrap(),
+                total,
+                etag: "\"fixture\"".into(),
+            };
+            tokio::fs::write(source_path(path), serde_json::to_vec(&source).unwrap())
+                .await
+                .unwrap();
         }
 
         #[tokio::test]
@@ -472,7 +620,7 @@ mod tests {
             for (status, headers, body) in [
                 (
                     "206 Partial Content",
-                    "Content-Range: bytes 3-5/6\r\n",
+                    "Content-Range: bytes 3-5/6\r\nETag: \"fixture\"\r\n",
                     b"def".as_slice(),
                 ),
                 ("200 OK", "", b"abcdef".as_slice()),
@@ -481,6 +629,7 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("video.mp4");
                 tokio::fs::write(part_path(&path), b"abc").await.unwrap();
+                record_source(&path, &server.url, 6).await;
                 let ctx = context().await;
                 let run = start(ctx.clone(), server.url.clone(), path.clone());
                 let request = server.next().await;
@@ -506,6 +655,7 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("video.mp4");
                 tokio::fs::write(part_path(&path), b"abc").await.unwrap();
+                record_source(&path, &server.url, 3).await;
                 let run = start(context().await, server.url.clone(), path.clone());
                 let request = server.next().await;
                 assert!(
@@ -516,18 +666,24 @@ mod tests {
                 );
                 drop(request.respond(response(
                     "416 Range Not Satisfiable",
-                    &format!("Content-Range: bytes */{total}\r\n"),
+                    &format!("Content-Range: bytes */{total}\r\nETag: \"fixture\"\r\n"),
                     b"",
                 )));
-                let result = run.await.unwrap();
-                if total == 3 {
-                    assert!(matches!(result.unwrap(), Outcome::Done));
-                    assert_eq!(tokio::fs::read(&path).await.unwrap(), b"abc");
-                } else {
-                    assert!(result.is_err());
-                    assert!(!path.exists());
-                    assert_eq!(tokio::fs::read(part_path(&path)).await.unwrap(), b"abc");
+                if total == 4 {
+                    // Another length is another file: restart rather than keep failing.
+                    let request = server.next().await;
+                    assert!(!request.head.to_ascii_lowercase().contains("range:"));
+                    drop(request.respond(response("200 OK", "", b"abcd")));
                 }
+                assert!(matches!(run.await.unwrap().unwrap(), Outcome::Done));
+                assert_eq!(
+                    tokio::fs::read(&path).await.unwrap(),
+                    if total == 3 {
+                        b"abc".as_slice()
+                    } else {
+                        b"abcd"
+                    }
+                );
             }
         }
 
@@ -536,7 +692,7 @@ mod tests {
             for reply in [
                 response(
                     "206 Partial Content",
-                    "Content-Range: bytes 2-4/5\r\n",
+                    "Content-Range: bytes 2-4/5\r\nETag: \"fixture\"\r\n",
                     b"def",
                 ),
                 response("503 Unavailable", "", b"unavailable"),
@@ -550,6 +706,7 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("video.mp4");
                 tokio::fs::write(part_path(&path), b"abc").await.unwrap();
+                record_source(&path, &server.url, 5).await;
                 let run = start(context().await, server.url.clone(), path.clone());
                 drop(server.next().await.respond(reply));
                 assert!(run.await.unwrap().is_err());
@@ -561,14 +718,15 @@ mod tests {
         #[tokio::test]
         async fn download_file_rejects_truncated_body_and_retains_resumable_prefix() {
             for reply in [
-                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-8/9\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndef".to_vec(),
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-8/9\r\nETag: \"fixture\"\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndef".to_vec(),
                 // Body framing is valid, but the advertised full range is incomplete.
-                response("206 Partial Content", "Content-Range: bytes 3-8/9\r\n", b"def"),
+                response("206 Partial Content", "Content-Range: bytes 3-8/9\r\nETag: \"fixture\"\r\n", b"def"),
             ] {
                 let mut server = Server::new().await;
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("video.mp4");
                 tokio::fs::write(part_path(&path), b"abc").await.unwrap();
+                record_source(&path, &server.url, 9).await;
                 let run = start(context().await, server.url.clone(), path.clone());
                 drop(server.next().await.respond(reply));
                 assert!(run.await.unwrap().is_err());
@@ -586,9 +744,10 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("video.mp4");
                 tokio::fs::write(part_path(&path), b"abc").await.unwrap();
+                record_source(&path, &server.url, 9).await;
                 let ctx = context().await;
                 let run = start(ctx.clone(), server.url.clone(), path.clone());
-                let held = server.next().await.respond(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-8/9\r\nContent-Length: 6\r\n\r\ndef".to_vec());
+                let held = server.next().await.respond(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-8/9\r\nETag: \"fixture\"\r\nContent-Length: 6\r\n\r\ndef".to_vec());
                 tokio::time::timeout(Duration::from_secs(5), async {
                     while tokio::fs::metadata(part_path(&path)).await.unwrap().len() != 6 {
                         tokio::task::yield_now().await;
