@@ -467,6 +467,7 @@ fn mint_in_context(
         )
         .map_err(|e| format!("cannot set browser user agent: {e}"))?;
     log::debug!("waiting for Cloudflare clearance in the mint tab");
+    let target_url = crate::jav::source::http::log_url(&opts.target_url);
     let navigation = transport
         .call_method_on_target(
             session.clone(),
@@ -478,9 +479,9 @@ fn mint_in_context(
                 referrer_policy: None,
             },
         )
-        .map_err(|e| format!("navigation to {} failed: {e}", opts.target_url))?;
+        .map_err(|e| format!("navigation to {target_url} failed: {e}"))?;
     if let Some(error) = navigation.error_text {
-        return Err(format!("navigation to {} failed: {error}", opts.target_url));
+        return Err(format!("navigation to {target_url} failed: {error}"));
     }
     let deadline = Instant::now() + opts.nav_timeout;
     loop {

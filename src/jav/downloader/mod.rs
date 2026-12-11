@@ -18,7 +18,7 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::jav::app::{AppCtx, DownloadRequest, TaskState, now_rfc3339};
-use crate::jav::source::http::{Fetcher, MediaRejected, validate_media_body};
+use crate::jav::source::http::{Fetcher, MediaRejected, log_url, validate_media_body};
 use crate::jav::source::scraper::VideoCard;
 use crate::jav::source::stream::m3u8::{M3u8Info, Segment};
 use crate::jav::source::stream::{self, StreamKind};
@@ -95,8 +95,7 @@ pub async fn download_video(ctx: Arc<AppCtx>, card: VideoCard, request: Download
     {
         Ok(r) => r,
         Err(e) => {
-            let msg = cloudflare_hint(&format!("{e:#}"));
-            finish_failed(&ctx, &cfg, &card, &msg).await;
+            finish_download_error(&ctx, &cfg, &card, e).await;
             return;
         }
     };
@@ -109,18 +108,7 @@ pub async fn download_video(ctx: Arc<AppCtx>, card: VideoCard, request: Download
             .resolution
             .map(|(w, h)| (w as u64, h as u64)),
     ) {
-        if !ctx.begin_terminal_commit(&id) {
-            finish_stopped(&ctx, &cfg, &id).await;
-            return;
-        }
-        log::info!("[{id}] {reason}");
-        ctx.update_task(&id, |task| {
-            task.state = TaskState::Skipped;
-            task.phase = "filtered".into();
-            task.message = reason;
-            task.speed_kbps = 0.0;
-        });
-        ctx.end_terminal_commit(&id);
+        finish_skipped(&ctx, &cfg, &id, "filtered", reason).await;
         return;
     }
 
@@ -245,8 +233,7 @@ async fn finish_run(
         Err(e) => {
             // The merger owns its staging file; preserve any previous output
             // when a replacement fails or is interrupted.
-            let msg = cloudflare_hint(&format!("{e:#}"));
-            finish_failed(ctx, cfg, card, &msg).await;
+            finish_download_error(ctx, cfg, card, e).await;
         }
     }
 }
@@ -422,6 +409,47 @@ async fn finish_completed(
         t.path = path.to_string_lossy().to_string();
     });
     ctx.end_terminal_commit(&card.id);
+}
+
+async fn finish_download_error(
+    ctx: &Arc<AppCtx>,
+    cfg: &crate::jav::config::Config,
+    card: &VideoCard,
+    error: anyhow::Error,
+) {
+    if MediaRejected::is_user_disabled(&error) {
+        finish_skipped(
+            ctx,
+            cfg,
+            &card.id,
+            "unavailable",
+            MediaRejected::UserDisable.to_string(),
+        )
+        .await;
+    } else {
+        finish_failed(ctx, cfg, card, &cloudflare_hint(&format!("{error:#}"))).await;
+    }
+}
+
+async fn finish_skipped(
+    ctx: &AppCtx,
+    cfg: &crate::jav::config::Config,
+    id: &str,
+    phase: &str,
+    reason: String,
+) {
+    if !ctx.begin_terminal_commit(id) {
+        finish_stopped(ctx, cfg, id).await;
+        return;
+    }
+    log::info!("[{id}] {reason}");
+    ctx.update_task(id, |task| {
+        task.state = TaskState::Skipped;
+        task.phase = phase.into();
+        task.message = reason;
+        task.speed_kbps = 0.0;
+    });
+    ctx.end_terminal_commit(id);
 }
 
 async fn finish_failed(
@@ -653,7 +681,7 @@ async fn prepare_track(
             let resp = fetch
                 .media_response(&encryption.key_url, page_url, None)
                 .await?;
-            Ok(resp.bytes().await?)
+            Ok(resp.bytes().await.map_err(wreq::Error::without_uri)?)
         })
         .await?;
         validate_media_body(&encryption.key_url, &data)?;
@@ -726,7 +754,7 @@ async fn download_segments(
     };
 
     let rejected = Arc::new(AtomicBool::new(false));
-    let mut last_error = String::new();
+    let mut last_error = anyhow::anyhow!("segment download failed");
     let pool = SegmentPool {
         ctx,
         fetch,
@@ -751,7 +779,7 @@ async fn download_segments(
         }
         attempt += 1;
         log::info!(
-            "[{id}] retrying {} segment(s), round={attempt}/3: {last_error}",
+            "[{id}] retrying {} segment(s), round={attempt}/3: {last_error:#}",
             failed.len(),
         );
         tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
@@ -776,10 +804,10 @@ async fn download_segments(
     match control(ctx, id) {
         TaskState::Cancelled => Ok(Outcome::Cancelled),
         TaskState::Paused => Ok(Outcome::Paused),
-        _ if rejected.load(Ordering::Relaxed) => anyhow::bail!("{last_error}"),
+        _ if rejected.load(Ordering::Relaxed) => Err(last_error),
         _ if !failed.is_empty() => {
             anyhow::bail!(
-                "{} segment(s) failed after 3 retries: {last_error}",
+                "{} segment(s) failed after 3 retries: {last_error:#}",
                 failed.len()
             )
         }
@@ -813,7 +841,7 @@ impl SegmentPool<'_> {
     async fn run(
         &self,
         indices: impl IntoIterator<Item = usize>,
-        last_error: &mut String,
+        last_error: &mut anyhow::Error,
     ) -> Vec<usize> {
         let id = self.id;
         let mut indices = indices.into_iter();
@@ -873,15 +901,17 @@ impl SegmentPool<'_> {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     log::debug!("[{id}] segment={index} fetch failed: {e:#}");
-                    if e.is::<MediaRejected>() || !self.rejected.load(Ordering::Relaxed) {
-                        *last_error = format!("{e:#}");
+                    if !MediaRejected::is_user_disabled(last_error)
+                        && (e.is::<MediaRejected>() || !self.rejected.load(Ordering::Relaxed))
+                    {
+                        *last_error = e;
                     }
                     failed.push(index);
                 }
                 Err(e) => {
                     log::error!("[{id}] segment {index} task failed: {e}");
                     if !self.rejected.load(Ordering::Relaxed) {
-                        *last_error = format!("segment {index} task failed: {e}");
+                        *last_error = anyhow::anyhow!("segment {index} task failed: {e}");
                     }
                     failed.push(index);
                 }
@@ -949,7 +979,7 @@ async fn fetch_segment(
             .await
             .context("media read timed out")?
         {
-            let chunk = chunk?;
+            let chunk = chunk.map_err(wreq::Error::without_uri)?;
             for part in chunk.chunks(64 * 1024) {
                 ctx.download_limiter
                     .acquire(
@@ -975,7 +1005,7 @@ async fn fetch_segment(
             anyhow::ensure!(
                 length == expected,
                 "incomplete HLS byte range for {}",
-                segment.url
+                log_url(&segment.url)
             );
         }
         Ok(())

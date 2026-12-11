@@ -254,7 +254,7 @@ pub async fn run_daily(ctx: Arc<AppCtx>, trigger: &str) -> anyhow::Result<DailyR
         report.failed += link.report.failed;
         let mut summary = format!(
             "{}: {}/{} completed, {} failed candidates",
-            link.cfg.popular_path,
+            crate::jav::source::http::log_url(&link.cfg.popular_path),
             link.report.completed,
             link.cfg.top_n.max(1),
             link.report.failed

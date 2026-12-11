@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::jav::config::Config;
-use crate::jav::source::http::Fetcher;
+use crate::jav::source::http::{Fetcher, log_url};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoCard {
@@ -71,11 +71,15 @@ pub fn parse_duration(text: &str) -> Option<u64> {
 /// separated by hyphens or underscores: `fc2-ppv-4968310`, `091326_001`.
 /// Section pages such as `/cn/actresses` have neither and are rejected, keeping navigation
 /// links out of the results.
-pub fn video_id_from_url(url: &str) -> Option<String> {
+pub fn video_id_from_url(url: &str, site_base: &str) -> Option<String> {
     let parsed = Url::parse(url).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
-    if !matches!(parsed.scheme(), "http" | "https")
-        || !(host == "missav.ai" || host.ends_with(".missav.ai"))
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if host != "missav.ai"
+        && !host.ends_with(".missav.ai")
+        && !Url::parse(site_base).is_ok_and(|base| base.origin() == parsed.origin())
     {
         return None;
     }
@@ -110,25 +114,29 @@ fn language_of(url: &str) -> Option<String> {
 /// Pure parser for a listing page, without a language restriction.
 #[cfg(test)]
 pub fn parse_list(html: &str) -> Vec<VideoCard> {
-    parse_list_for_language(html, None)
+    parse_list_for_language(html, None, "https://missav.ai")
 }
 
 /// Parse a listing, optionally keeping only one language subtree so that the
 /// language switcher links on the page cannot smuggle in duplicates.
-pub fn parse_list_for_language(html: &str, language: Option<&str>) -> Vec<VideoCard> {
+pub fn parse_list_for_language(
+    html: &str,
+    language: Option<&str>,
+    site_base: &str,
+) -> Vec<VideoCard> {
     let doc = Document::from(html);
     let mut cards: Vec<VideoCard> = Vec::new();
 
     for card in doc.select("div.thumbnail").iter() {
         // Every detail link for this card, including the headline one.
-        let anchors = card.select("a[href*=\"missav.ai\"]");
+        let anchors = card.select("a[href]");
         let mut url = None;
         let mut id = None;
         for anchor in anchors.iter() {
             let Some(href) = anchor.attr("href").map(|v| v.to_string()) else {
                 continue;
             };
-            let Some(slug) = video_id_from_url(&href) else {
+            let Some(slug) = video_id_from_url(&href, site_base) else {
                 continue;
             };
             if let Some(want) = language
@@ -219,10 +227,14 @@ pub async fn fetch_popular(
             Some(&format!("{}/", cfg.site_base.trim_end_matches('/'))),
         )
         .await
-        .with_context(|| format!("failed to fetch {url}"))?;
-    let mut cards = parse_list_for_language(&html, cfg.language_filter().as_deref());
+        .with_context(|| format!("failed to fetch {}", log_url(&url)))?;
+    let mut cards =
+        parse_list_for_language(&html, cfg.language_filter().as_deref(), &cfg.site_base);
     if cards.is_empty() {
-        anyhow::bail!("no videos parsed from {url} — the markup may have changed");
+        anyhow::bail!(
+            "no videos parsed from {} — the markup may have changed",
+            log_url(&url)
+        );
     }
     if let Some(matcher) = matcher {
         cards.retain(|card| matcher.is_match(&card.title));
@@ -262,7 +274,7 @@ mod tests {
 
     #[test]
     fn parses_cards_from_the_live_listing() {
-        let cards = parse_list_for_language(LIVE_LISTING, Some("cn"));
+        let cards = parse_list_for_language(LIVE_LISTING, Some("cn"), "https://missav.ai");
         assert!(
             cards.len() >= 10,
             "expected a full page of cards, got {}",
@@ -291,7 +303,7 @@ mod tests {
 
     #[test]
     fn live_listing_titles_are_not_bare_slugs() {
-        let cards = parse_list_for_language(LIVE_LISTING, Some("cn"));
+        let cards = parse_list_for_language(LIVE_LISTING, Some("cn"), "https://missav.ai");
         // A title that fell back to the id would mean the headline selector
         // stopped matching, which is the failure mode worth catching.
         let fallbacks = cards.iter().filter(|c| c.title == c.id).count();
@@ -328,10 +340,13 @@ mod tests {
           <a href="https://missav.ai/cn/fc2-ppv-2" alt="y"><img data-src="b.jpg" alt="B"></a>
           <div><a href="https://missav.ai/cn/fc2-ppv-2">B</a></div>
         </div>"#;
-        let only_cn = parse_list_for_language(mixed, Some("cn"));
+        let only_cn = parse_list_for_language(mixed, Some("cn"), "https://missav.ai");
         assert_eq!(only_cn.len(), 1);
         assert_eq!(only_cn[0].id, "fc2-ppv-2");
-        assert_eq!(parse_list_for_language(mixed, None).len(), 2);
+        assert_eq!(
+            parse_list_for_language(mixed, None, "https://missav.ai").len(),
+            2
+        );
     }
 
     #[test]
@@ -347,23 +362,36 @@ mod tests {
     #[test]
     fn video_id_extraction() {
         assert_eq!(
-            video_id_from_url("https://missav.ai/cn/fc2-ppv-4968310").as_deref(),
+            video_id_from_url("https://missav.ai/cn/fc2-ppv-4968310", "https://missav.ai")
+                .as_deref(),
             Some("fc2-ppv-4968310")
         );
         assert_eq!(
-            video_id_from_url("https://missav.ai/fc2-ppv-4968310").as_deref(),
+            video_id_from_url("https://missav.ai/fc2-ppv-4968310", "https://missav.ai").as_deref(),
             Some("fc2-ppv-4968310")
         );
         assert_eq!(
-            video_id_from_url("https://missav.ai/en/abp-123?x=1").as_deref(),
+            video_id_from_url("https://missav.ai/en/abp-123?x=1", "https://missav.ai").as_deref(),
             Some("abp-123")
         );
         // Section pages are not videos.
-        assert_eq!(video_id_from_url("https://missav.ai/cn/actresses"), None);
-        assert_eq!(video_id_from_url("https://missav.ai/cn/vip"), None);
-        assert_eq!(video_id_from_url("https://missav.ai/dm597/cn/fc2"), None);
+        assert_eq!(
+            video_id_from_url("https://missav.ai/cn/actresses", "https://missav.ai"),
+            None
+        );
+        assert_eq!(
+            video_id_from_url("https://missav.ai/cn/vip", "https://missav.ai"),
+            None
+        );
+        assert_eq!(
+            video_id_from_url("https://missav.ai/dm597/cn/fc2", "https://missav.ai"),
+            None
+        );
         // Other hosts are ignored even if the path looks right.
-        assert_eq!(video_id_from_url("https://example.com/cn/abp-123"), None);
+        assert_eq!(
+            video_id_from_url("https://example.com/cn/abp-123", "https://missav.ai"),
+            None
+        );
     }
 
     #[test]

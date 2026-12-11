@@ -7,14 +7,14 @@
 
 pub mod m3u8;
 
-use std::error::Error;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use anyhow::Context;
 use dom_query::Document;
 use url::Url;
 
-use crate::jav::source::http::{Fetcher, MediaRejected, validate_media_body};
+use crate::jav::source::http::{Fetcher, MediaRejected, log_url, validate_media_body};
 
 use m3u8::{M3u8Info, parse_master_variants, parse_media_m3u8, select_audio_uri, select_variant};
 
@@ -107,7 +107,7 @@ pub async fn resolve_stream(
 
     let info = resolve_playlist(fetch, page_url, &playlist_url, resolution)
         .await
-        .map_err(|e| anyhow::anyhow!("cannot read the playlist {playlist_url}: {e}"))?;
+        .with_context(|| format!("cannot read the playlist {}", log_url(&playlist_url)))?;
 
     log::debug!(
         "playlist: {} segments, {:.1} min, resolution {:?}",
@@ -246,7 +246,7 @@ pub async fn resolve_playlist(
     origin_url: &str,
     playlist_url: &str,
     resolution: &str,
-) -> Result<M3u8Info, Box<dyn Error>> {
+) -> anyhow::Result<M3u8Info> {
     Box::pin(resolve_recursive(
         fetch,
         origin_url,
@@ -258,9 +258,8 @@ pub async fn resolve_playlist(
 }
 
 /// Boxed future used by the recursive playlist resolver.
-type ResolveFuture<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<M3u8Info, Box<dyn Error>>> + Send + 'a>,
->;
+type ResolveFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<M3u8Info>> + Send + 'a>>;
 
 fn resolve_recursive<'a>(
     fetch: &'a Fetcher,
@@ -271,7 +270,7 @@ fn resolve_recursive<'a>(
 ) -> ResolveFuture<'a> {
     Box::pin(async move {
         if depth > 5 {
-            return Err("m3u8 recursion limit exceeded".into());
+            anyhow::bail!("m3u8 recursion limit exceeded");
         }
 
         let mut last_err = String::new();
@@ -289,18 +288,18 @@ fn resolve_recursive<'a>(
                                 .trim_start()
                                 .starts_with("#EXTM3U")
                             {
-                                return Err(format!(
-                                    "invalid HLS playlist at {playlist_url}: missing #EXTM3U"
-                                )
-                                .into());
+                                anyhow::bail!(
+                                    "invalid HLS playlist at {}: missing #EXTM3U",
+                                    log_url(playlist_url)
+                                );
                             }
                             text = t;
                             break;
                         }
-                        Err(e) => last_err = e.to_string(),
+                        Err(e) => last_err = e.without_uri().to_string(),
                     }
                 }
-                Err(e) if e.is::<MediaRejected>() => return Err(e.into()),
+                Err(e) if e.is::<MediaRejected>() => return Err(e),
                 Err(e) => last_err = e.to_string(),
             }
             if attempt < 3 {
@@ -308,7 +307,7 @@ fn resolve_recursive<'a>(
             }
         }
         if text.is_empty() {
-            return Err(last_err.into());
+            anyhow::bail!(last_err);
         }
 
         let base_url = Url::parse(&effective_url)?;
@@ -317,9 +316,10 @@ fn resolve_recursive<'a>(
         if text.contains("#EXT-X-STREAM-INF") {
             let variants = parse_master_variants(&text, &base_url);
             if variants.is_empty() {
-                return Err("master playlist contains no variants".into());
+                anyhow::bail!("master playlist contains no variants");
             }
             let mut resolved = Vec::new();
+            let mut all_disabled = true;
             for variant in variants {
                 match Box::pin(resolve_recursive(
                     fetch,
@@ -337,13 +337,20 @@ fn resolve_recursive<'a>(
                         resolved.push(info);
                     }
                     Err(e) => {
-                        last_err = format!("variant {}: {e}", variant.uri);
-                        log::debug!("{last_err}");
+                        let reason = format!("variant {}: {e}", log_url(&variant.uri));
+                        log::debug!("{reason}");
+                        if !MediaRejected::is_user_disabled(&e) {
+                            last_err = reason;
+                            all_disabled = false;
+                        }
                     }
                 }
             }
             if resolved.is_empty() {
-                return Err(format!("no variant playlist could be resolved: {last_err}").into());
+                if all_disabled {
+                    return Err(MediaRejected::UserDisable.into());
+                }
+                anyhow::bail!("no variant playlist could be resolved: {last_err}");
             }
 
             // Variant choice is purely about resolution; duration is reported
@@ -362,14 +369,16 @@ fn resolve_recursive<'a>(
                 .variant
                 .audio_group
                 .as_deref()
-                .map(|group| select_audio_uri(&text, &base_url, group))
+                .map(|group| {
+                    select_audio_uri(&text, &base_url, group).map_err(|e| anyhow::anyhow!("{e}"))
+                })
                 .transpose()?
                 .flatten();
             if let Some(uri) = audio_uri {
                 let audio =
                     resolve_recursive(fetch, origin_url, &uri, resolution, depth + 1).await?;
                 if audio.segments.is_empty() || audio.audio.is_some() {
-                    return Err("invalid external HLS audio playlist".into());
+                    anyhow::bail!("invalid external HLS audio playlist");
                 }
                 info.audio = Some(Box::new(audio));
             }
@@ -378,7 +387,7 @@ fn resolve_recursive<'a>(
 
         // 2. Media playlist.
         if text.contains("#EXTINF:") {
-            return parse_media_m3u8(&text, &base_url);
+            return parse_media_m3u8(&text, &base_url).map_err(|e| anyhow::anyhow!("{e}"));
         }
 
         // 3. Indirection: the body only lists sub-playlists.
@@ -396,8 +405,10 @@ fn resolve_recursive<'a>(
         }
         if !sub_urls.is_empty() {
             let mut infos = Vec::new();
+            let mut saw_disabled = false;
+            let mut other_error = None;
             for sub in sub_urls {
-                if let Ok(info) = Box::pin(resolve_recursive(
+                match Box::pin(resolve_recursive(
                     fetch,
                     origin_url,
                     &sub,
@@ -406,8 +417,13 @@ fn resolve_recursive<'a>(
                 ))
                 .await
                 {
-                    infos.push(info);
+                    Ok(info) => infos.push(info),
+                    Err(e) if MediaRejected::is_user_disabled(&e) => saw_disabled = true,
+                    Err(e) => other_error = Some(e),
                 }
+            }
+            if infos.is_empty() && saw_disabled {
+                return Err(other_error.unwrap_or_else(|| MediaRejected::UserDisable.into()));
             }
             if let Some(best) = infos.into_iter().max_by(|a, b| {
                 a.total_duration
@@ -418,7 +434,7 @@ fn resolve_recursive<'a>(
             }
         }
 
-        parse_media_m3u8(&text, &base_url)
+        parse_media_m3u8(&text, &base_url).map_err(|e| anyhow::anyhow!("{e}"))
     })
 }
 

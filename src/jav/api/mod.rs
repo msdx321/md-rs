@@ -249,18 +249,18 @@ async fn start_download(
     State(ctx): State<Arc<AppCtx>>,
     Json(req): Json<DownloadRequest>,
 ) -> ApiResult<Json<Value>> {
+    let cfg = ctx.config();
     let (id, url) = match (&req.id, &req.url) {
         (Some(id), Some(url)) => (id.clone(), url.clone()),
-        (Some(id), None) => {
-            let cfg = ctx.config();
-            (
-                id.clone(),
-                cfg.for_link(&cfg.listing_links()[0]).video_url(id),
-            )
-        }
+        (Some(id), None) => (
+            id.clone(),
+            cfg.for_link(&cfg.listing_links()[0]).video_url(id),
+        ),
         (None, Some(url)) => {
-            let id = scraper::video_id_from_url(url).ok_or_else(|| {
-                ApiError::bad_request("url must look like https://missav.ai/<lang>/<id>")
+            let id = scraper::video_id_from_url(url, &cfg.site_base).ok_or_else(|| {
+                ApiError::bad_request(
+                    "URL must identify a video on MissAV or the configured mirror",
+                )
             })?;
             (id, url.clone())
         }
@@ -269,7 +269,9 @@ async fn start_download(
 
     // The id is a MissAV slug (`fc2-ppv-4968310`), not a bare number, and it
     // has to agree with the URL so a mismatch cannot download the wrong video.
-    if id.is_empty() || scraper::video_id_from_url(&url).as_deref() != Some(id.as_str()) {
+    if id.is_empty()
+        || scraper::video_id_from_url(&url, &cfg.site_base).as_deref() != Some(id.as_str())
+    {
         return Err(ApiError::bad_request(
             "id must be a video slug that matches the video URL",
         ));

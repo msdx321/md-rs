@@ -11,8 +11,10 @@
 //! without rebuilding anything.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
+use futures_util::StreamExt;
 use wreq_util::Profile;
 
 use crate::jav::source::cf::{CookieStore, is_cloudflare_challenge};
@@ -102,6 +104,64 @@ fn same_site(a: &str, b: &str) -> bool {
     let a = a.trim_start_matches("www.").to_lowercase();
     let b = b.trim_start_matches("www.").to_lowercase();
     a == b || a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}"))
+}
+
+/// Keep signed query parameters and fragments out of diagnostics.
+pub fn log_url(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or_default()
+}
+
+fn is_surrit(uri: &wreq::Uri) -> bool {
+    uri.scheme_str() == Some("https")
+        && uri.authority().is_some_and(|a| {
+            let host = a.as_str().strip_suffix(":443").unwrap_or(a.as_str());
+            ["surrit.com", "c.surrit.com", "surrit.mrstcdn.store"]
+                .iter()
+                .any(|allowed| host.eq_ignore_ascii_case(allowed))
+        })
+}
+
+fn is_xml(resp: &wreq::Response) -> bool {
+    resp.headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| {
+            v.trim().eq_ignore_ascii_case("application/xml")
+                || v.trim().eq_ignore_ascii_case("text/xml")
+        })
+}
+
+/// OSS error documents are small. Incomplete or malformed responses prove nothing.
+async fn oss_user_disabled(resp: wreq::Response) -> bool {
+    if resp.status() != wreq::StatusCode::FORBIDDEN || !is_xml(&resp) || !is_surrit(resp.uri()) {
+        return false;
+    }
+    let read = async {
+        let mut body = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.ok()?;
+            if chunk.len() > 16 * 1024 - body.len() {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let doc = roxmltree::Document::parse(std::str::from_utf8(&body).ok()?).ok()?;
+        let root = doc.root_element();
+        let mut codes = root.children().filter(|n| n.has_tag_name("Code"));
+        let code = codes.next()?;
+        Some(
+            root.has_tag_name("Error")
+                && codes.next().is_none()
+                && code.children().count() == 1
+                && code.text() == Some("UserDisable"),
+        )
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), read).await,
+        Ok(Some(true))
+    )
 }
 
 /// A request factory bundling the client with the site credentials.
@@ -214,7 +274,8 @@ impl Fetcher {
         };
         let resp = tokio::time::timeout(timeout, request.send())
             .await
-            .context("media response timed out")??;
+            .context("media response timed out")?
+            .map_err(wreq::Error::without_uri)?;
         let status = resp.status();
         let headers = resp.headers();
         let challenge = headers
@@ -239,14 +300,22 @@ impl Fetcher {
                 "access failed"
             };
             let ray = ray.map(|id| format!(", cf-ray: {id}")).unwrap_or_default();
-            return Err(MediaRejected(format!(
+            let rejection = MediaRejected::Access(format!(
                 "media request for {}: {reason} (HTTP {status}{ray})",
-                resp.uri()
-            ))
-            .into());
+                log_url(&resp.uri().to_string())
+            ));
+            if (challenge || status == wreq::StatusCode::FORBIDDEN || html && status.is_success())
+                && self.surrit_user_disabled(resp, url, origin).await
+            {
+                return Err(MediaRejected::UserDisable.into());
+            }
+            return Err(rejection.into());
         }
         if !status.is_success() {
-            anyhow::bail!("media request for {}: HTTP {status}", resp.uri());
+            anyhow::bail!(
+                "media request for {}: HTTP {status}",
+                log_url(&resp.uri().to_string())
+            );
         }
         if let Some((start, length)) = range {
             let end = byte_range_end(start, length).map_err(anyhow::Error::msg)? - 1;
@@ -258,10 +327,40 @@ impl Fetcher {
                         .and_then(|v| v.to_str().ok())
                         .is_some_and(|v| v.starts_with(&expected)),
                 "server did not honor HLS byte range for {}",
-                resp.uri()
+                log_url(&resp.uri().to_string())
             );
         }
         Ok(resp)
+    }
+
+    async fn surrit_user_disabled(&self, resp: wreq::Response, url: &str, page_url: &str) -> bool {
+        if !is_surrit(resp.uri())
+            || !url.parse().is_ok_and(|uri| is_surrit(&uri))
+            || crate::jav::source::scraper::video_id_from_url(page_url, &self.site_base).is_none()
+        {
+            return false;
+        }
+        if resp.status() == wreq::StatusCode::FORBIDDEN && is_xml(&resp) {
+            return oss_user_disabled(resp).await;
+        }
+
+        // A CDN challenge can mask OSS. Check the same resource as a cross-origin
+        // player would, without the page credentials or the download's cookie jar.
+        drop(resp);
+        let referer = referer_for(page_url).expect("validated MissAV URL");
+        let probe = self
+            .client
+            .get(url)
+            .header("origin", referer.trim_end_matches('/'))
+            .header("referer", referer)
+            .redirect(wreq::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await;
+        match probe {
+            Ok(resp) => oss_user_disabled(resp).await,
+            Err(_) => false,
+        }
     }
 
     /// GET a URL and decode the body as text.
@@ -301,9 +400,14 @@ impl Fetcher {
         referer: Option<&str>,
         credentials: &(String, String),
     ) -> anyhow::Result<String> {
-        let resp = self.request(url, referer, credentials).send().await?;
+        let resp = self
+            .request(url, referer, credentials)
+            .send()
+            .await
+            .map_err(wreq::Error::without_uri)?;
+        let url = log_url(url);
         let status = resp.status();
-        let body = resp.text().await?;
+        let body = resp.text().await.map_err(wreq::Error::without_uri)?;
 
         if is_cloudflare_challenge(&body) {
             return Err(anyhow::Error::new(ChallengeSignal::body(url)));
@@ -320,11 +424,23 @@ impl Fetcher {
 
 /// A permanent media rejection: retrying every segment cannot repair it.
 #[derive(Debug)]
-pub struct MediaRejected(String);
+pub enum MediaRejected {
+    Access(String),
+    UserDisable,
+}
+
+impl MediaRejected {
+    pub fn is_user_disabled(error: &anyhow::Error) -> bool {
+        matches!(error.downcast_ref::<Self>(), Some(Self::UserDisable))
+    }
+}
 
 impl std::fmt::Display for MediaRejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Access(reason) => f.write_str(reason),
+            Self::UserDisable => f.write_str("Surrit media unavailable (OSS UserDisable)"),
+        }
     }
 }
 
@@ -340,8 +456,9 @@ pub fn validate_media_body(url: &str, data: &[u8]) -> anyhow::Result<()> {
         || lower.starts_with("<html")
         || lower.contains("<title>attention required")
     {
-        return Err(MediaRejected(format!(
-            "media request for {url}: empty, HTML or Cloudflare response instead of media"
+        return Err(MediaRejected::Access(format!(
+            "media request for {}: empty, HTML or Cloudflare response instead of media",
+            log_url(url)
         ))
         .into());
     }
