@@ -6,7 +6,7 @@ mod progress;
 mod telegram;
 
 use crate::storage::{Connection, Database};
-pub use progress::{relocate_partial, resume_offset};
+pub use progress::resume_offset;
 use std::path::Path;
 
 /// Import in one transaction before either engine starts, then install configs

@@ -413,6 +413,24 @@ impl ApiState {
         }
     }
 
+    pub(crate) async fn already_downloaded(
+        &self,
+        key: &str,
+        file_ids: &Mutex<rustc_hash::FxHashMap<String, u64>>,
+    ) -> anyhow::Result<bool> {
+        let cutoff = self.history_cutoff();
+        let cached = file_ids
+            .lock()
+            .await
+            .get(key)
+            .is_some_and(|time| *time > cutoff);
+        let conn = self.database.connection().await;
+        if cached {
+            return Ok(!history::was_forgotten(&conn, key).await?);
+        }
+        history::has_media(&conn, key, cutoff).await
+    }
+
     pub async fn download_started(
         &self,
         msg_id: i32,
@@ -451,17 +469,27 @@ impl ApiState {
         self.publish_progress().await;
     }
 
-    pub async fn download_finished(&self, transfer_id: u64, bytes: u64, completed: bool) {
+    pub async fn download_finished(
+        &self,
+        transfer_id: u64,
+        bytes: u64,
+        saved: Option<(&Path, &str)>,
+    ) {
         let item = self.stats.lock().await.active.remove(&transfer_id);
         if let Some(item) = item
-            && completed
+            && let Some((path, key)) = saved
         {
             let _history = self.history_write.lock().await;
             let mut completed = CompletedDownload {
                 id: 0,
                 msg_id: item.msg_id,
-                file_name: item.file_name,
-                path: item.path,
+                media_key: Some(key.to_owned()),
+                file_name: path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                path: path.display().to_string(),
                 bytes,
                 completed_at: now_millis(),
             };

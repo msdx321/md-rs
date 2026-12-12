@@ -95,7 +95,17 @@ impl MediaPaths {
     }
 }
 
-/// Build safe paths while retaining the exact mapping for ordinary filenames.
+/// A message can be edited and a filename can be shared by unrelated media.
+/// The same key owns the download slot, partial file, checkpoint and history.
+pub(crate) fn media_key(media: &Media) -> String {
+    match media {
+        Media::Photo(p) => format!("photo-{}-{}", p.id(), p.size().unwrap_or(0)),
+        Media::Document(d) => format!("document-{}-{}", d.id(), d.size().unwrap_or(0)),
+        _ => unreachable!("only photos and documents are downloadable"),
+    }
+}
+
+/// Build safe paths while retaining the configured output filename.
 pub(crate) fn build_media_paths(
     msg: &grammers_client::message::Message,
     media: &Media,
@@ -200,8 +210,8 @@ fn media_paths(
 
     let temp_path = cfg
         .temp_path
-        .join(final_path.strip_prefix(&cfg.save_path)?)
-        .with_extension(format!("{ext}.part"));
+        .join(dir.strip_prefix(&cfg.save_path)?)
+        .join(format!(".md-rs-{}.part", media_key(media)));
 
     let paths = MediaPaths {
         temp: temp_path,
@@ -276,7 +286,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_components_are_confined_and_safe_legacy_mapping_resumes() {
+    async fn remote_components_are_confined_and_only_identified_partials_resume() {
         let root = tempfile::tempdir().unwrap();
         let cfg = config(root.path());
         let safe = paths(&cfg, "旅行", "", "报告.pdf").unwrap();
@@ -286,7 +296,7 @@ mod tests {
         );
         assert_eq!(
             safe.temp,
-            cfg.temp_path.join("旅行/2026_09/7 - 报告.pdf.part")
+            cfg.temp_path.join("旅行/2026_09/.md-rs-document-42-9.part")
         );
         std::fs::create_dir_all(safe.final_path.parent().unwrap()).unwrap();
         std::fs::create_dir_all(safe.temp.parent().unwrap()).unwrap();
@@ -296,17 +306,23 @@ mod tests {
         let db = crate::storage::Database::open(":memory:").await.unwrap();
         safe.validate_temp().unwrap();
         safe.validate_final().unwrap();
-        crate::migration::relocate_partial(&safe.final_path, &safe.temp, &db)
+        assert_eq!(
+            super::super::progress::resume_offset(&safe.temp, 9, &db)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"safe-data");
+        std::fs::write(&safe.temp, b"safe-data").unwrap();
+        super::super::progress::write_progress(&safe.temp, 9, &db)
             .await
             .unwrap();
-        assert_eq!(std::fs::read(&safe.temp).unwrap(), b"safe-data");
         assert_eq!(
             super::super::progress::resume_offset(&safe.temp, 9, &db)
                 .await
                 .unwrap(),
             9
         );
-        assert!(!legacy.exists());
         let sentinel = root.path().join("sentinel");
         std::fs::write(&sentinel, b"untouched").unwrap();
         for name in [
@@ -363,17 +379,24 @@ mod tests {
         );
         assert_eq!(
             item.temp,
-            cfg.temp_path.join("旅行/2026/09/7 - 报告.pdf.part")
+            cfg.temp_path.join("旅行/2026/09/.md-rs-document-42-9.part")
         );
         std::fs::create_dir_all(item.final_path.parent().unwrap()).unwrap();
         std::fs::create_dir_all(item.temp.parent().unwrap()).unwrap();
         let legacy = appended(&item.final_path, ".part");
         std::fs::write(&legacy, b"hierarchy").unwrap();
         std::fs::write(appended(&legacy, ".progress"), b"9").unwrap();
-        crate::migration::relocate_partial(&item.final_path, &item.temp, &db)
+        assert_eq!(
+            super::super::progress::resume_offset(&item.temp, 9, &db)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"hierarchy");
+        std::fs::write(&item.temp, b"hierarchy").unwrap();
+        super::super::progress::write_progress(&item.temp, 9, &db)
             .await
             .unwrap();
-        assert_eq!(std::fs::read(&item.temp).unwrap(), b"hierarchy");
         assert_eq!(
             super::super::progress::resume_offset(&item.temp, 9, &db)
                 .await

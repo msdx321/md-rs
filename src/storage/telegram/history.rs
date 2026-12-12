@@ -8,6 +8,7 @@ pub fn retention_ms(days: u32) -> u64 {
 pub struct CompletedDownload {
     pub id: i64,
     pub msg_id: i32,
+    pub media_key: Option<String>,
     pub file_name: String,
     pub path: String,
     pub bytes: u64,
@@ -25,11 +26,12 @@ impl CompletedDownload {
 pub async fn load(db: &Database, now: u64, days: u32) -> anyhow::Result<Vec<CompletedDownload>> {
     let conn = db.connection().await;
     delete_expired(&conn, now, days).await?;
-    let mut rows = conn.query("SELECT message_id,file_name,path,bytes,completed_at,id FROM telegram_history ORDER BY completed_at,id", ()).await?;
+    let mut rows = conn.query("SELECT message_id,file_name,path,bytes,completed_at,id,media_key FROM telegram_history ORDER BY completed_at,id", ()).await?;
     let mut history = Vec::new();
     while let Some(row) = rows.next().await? {
         history.push(CompletedDownload {
             id: row.get(5)?,
+            media_key: row.get(6)?,
             msg_id: row.get(0)?,
             file_name: row.get(1)?,
             path: row.get(2)?,
@@ -42,11 +44,11 @@ pub async fn load(db: &Database, now: u64, days: u32) -> anyhow::Result<Vec<Comp
 
 pub async fn insert(conn: &Connection, item: &mut CompletedDownload) -> anyhow::Result<()> {
     let tx = conn.transaction().await?;
-    tx.execute("INSERT INTO telegram_history(message_id,file_name,path,bytes,completed_at) VALUES (?,?,?,?,?)", (item.msg_id,item.file_name.clone(),item.path.clone(),i64::try_from(item.bytes)?,i64::try_from(item.completed_at)?)).await?;
+    tx.execute("INSERT INTO telegram_history(message_id,file_name,path,bytes,completed_at,media_key) VALUES (?,?,?,?,?,?)", (item.msg_id,item.file_name.clone(),item.path.clone(),i64::try_from(item.bytes)?,i64::try_from(item.completed_at)?, item.media_key.as_deref())).await?;
     let id = tx.last_insert_rowid();
     tx.execute(
         "DELETE FROM telegram_forgotten WHERE path=?",
-        [item.path.as_str()],
+        [item.media_key.as_deref().unwrap_or(&item.path)],
     )
     .await?;
     tx.commit().await?;
@@ -58,16 +60,28 @@ pub async fn insert(conn: &Connection, item: &mut CompletedDownload) -> anyhow::
 pub async fn forget(conn: &Connection, item: &CompletedDownload, now: u64) -> anyhow::Result<()> {
     conn.execute(
         "INSERT INTO telegram_forgotten(path,forgotten_at) VALUES (?,?) ON CONFLICT(path) DO UPDATE SET forgotten_at=excluded.forgotten_at",
-        (item.path.as_str(), i64::try_from(now)?),
+        (item.media_key.as_deref().unwrap_or(&item.path), i64::try_from(now)?),
     ).await?;
     conn.execute("DELETE FROM telegram_history WHERE id=?", [item.id])
         .await?;
     Ok(())
 }
 
-pub async fn was_forgotten(conn: &Connection, path: &str) -> anyhow::Result<bool> {
+pub async fn has_media(conn: &Connection, key: &str, cutoff: u64) -> anyhow::Result<bool> {
     Ok(conn
-        .query("SELECT 1 FROM telegram_forgotten WHERE path=?", [path])
+        .query(
+            "SELECT 1 FROM telegram_history WHERE media_key=? AND completed_at>? LIMIT 1",
+            (key, i64::try_from(cutoff)?),
+        )
+        .await?
+        .next()
+        .await?
+        .is_some())
+}
+
+pub async fn was_forgotten(conn: &Connection, key: &str) -> anyhow::Result<bool> {
+    Ok(conn
+        .query("SELECT 1 FROM telegram_forgotten WHERE path=?", [key])
         .await?
         .next()
         .await?

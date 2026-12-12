@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use log::info;
@@ -36,20 +37,9 @@ pub(super) async fn finalize_download(
     let final_path = &paths.final_path;
     tokio::fs::create_dir_all(final_path.parent().unwrap_or(Path::new("."))).await?;
     paths.validate_final()?;
-    match tokio::fs::rename(temp_path, final_path).await {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-            // Stage on the destination disk so a failed copy is never a completed file.
-            let mut staging = final_path.as_os_str().to_owned();
-            staging.push(".part");
-            let staging = std::path::PathBuf::from(staging);
-            tokio::fs::copy(temp_path, &staging).await?;
-            tokio::fs::File::open(&staging).await?.sync_all().await?;
-            tokio::fs::rename(&staging, final_path).await?;
-            tokio::fs::remove_file(temp_path).await?;
-        }
-        Err(error) => return Err(error.into()),
-    }
+    let source = temp_path.clone();
+    let target = final_path.clone();
+    let final_path = tokio::task::spawn_blocking(move || publish(&source, &target)).await??;
     clear_progress(temp_path, &web_state.database).await?;
 
     remember_file_id(msg_id, fid, file_ids, web_state).await;
@@ -59,8 +49,46 @@ pub(super) async fn finalize_download(
         format_byte(actual as f64),
         final_path.display()
     );
-    web_state.download_finished(transfer_id, actual, true).await;
+    web_state
+        .download_finished(transfer_id, actual, Some((&final_path, fid)))
+        .await;
     Ok(())
+}
+
+/// The filesystem decides which writer gets the requested name, including
+/// aliases on case-insensitive volumes. Never replace an existing destination.
+fn publish(source: &Path, target: &Path) -> std::io::Result<PathBuf> {
+    let mut partial = tempfile::TempPath::try_from_path(source)?;
+    partial.disable_cleanup(true);
+    let mut staged = false;
+    let mut candidate = target.to_owned();
+    let mut number = 1u64;
+    loop {
+        match partial.persist_noclobber(&candidate) {
+            Ok(()) => {
+                if staged {
+                    std::fs::remove_file(source)?;
+                }
+                return Ok(candidate);
+            }
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
+                partial = error.path;
+                let stem = target.file_stem().unwrap_or_default().to_string_lossy();
+                let ext = target.extension().unwrap_or_default().to_string_lossy();
+                candidate = target.with_file_name(format!("{stem} ({number}).{ext}"));
+                number += 1;
+            }
+            Err(error) if error.error.kind() == ErrorKind::CrossesDevices && !staged => {
+                let staging =
+                    tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))?;
+                std::fs::copy(source, staging.path())?;
+                staging.as_file().sync_all()?;
+                partial = staging.into_temp_path();
+                staged = true;
+            }
+            Err(error) => return Err(error.error),
+        }
+    }
 }
 
 /// Record a completed file ID in the bounded dedup cache and its database copy.

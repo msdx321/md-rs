@@ -175,7 +175,7 @@ impl Database {
             .context("missing schema version")?
             .get(0)?;
         anyhow::ensure!(
-            version <= 8,
+            version <= 9,
             "database schema version {version} is newer than this app supports"
         );
         if version == 0 {
@@ -209,6 +209,10 @@ impl Database {
         if version < 8 {
             tx.execute_batch(include_str!("schema-v8.sql")).await?;
             tx.execute_batch("PRAGMA user_version=8").await?;
+        }
+        if version < 9 {
+            tx.execute_batch(include_str!("schema-v9.sql")).await?;
+            tx.execute_batch("PRAGMA user_version=9").await?;
         }
         tx.commit().await?;
         Ok(Self(Arc::new(Mutex::new(connection))))

@@ -132,15 +132,6 @@ pub(super) async fn list(
             &mut crate::telegram::app::scan::DialogLookup::new(&session.client),
         )
         .await?;
-        let mut cfg = crate::telegram::config::FILE
-            .load_optional_off_thread()
-            .await?
-            .unwrap_or_default();
-        {
-            let common = state.common.borrow();
-            cfg.save_path = common.telegram_download_path.clone();
-            cfg.temp_path = common.temp_path.join("telegram");
-        }
         let mut messages = session
             .client
             .search_messages(peer)
@@ -157,36 +148,13 @@ pub(super) async fn list(
             let Some(media) = message.media() else {
                 continue;
             };
-            let (fid, media_type) = match &media {
-                Media::Photo(photo) => (photo.id().to_string(), "photo"),
-                Media::Document(document) => (document.id().to_string(), "video"),
+            let media_type = match &media {
+                Media::Photo(_) => "photo",
+                Media::Document(_) => "video",
                 _ => continue,
             };
-            let cutoff = state.history_cutoff();
-            let mut downloaded = session
-                .file_ids
-                .lock()
-                .await
-                .get(&fid)
-                .is_some_and(|time| *time > cutoff);
-            let paths =
-                crate::telegram::downloader::paths::build_media_paths(&message, &media, &cfg)?;
-            let final_path = paths.final_path.to_string_lossy();
-            if !downloaded {
-                // File IDs are a bounded dedup cache, not the completion ledger.
-                let stats = state.stats.lock().await;
-                downloaded = stats
-                    .completed
-                    .iter()
-                    .any(|item| item.path == final_path.as_ref() && item.completed_at > cutoff);
-            }
-            if downloaded {
-                downloaded = !crate::telegram::storage::history::was_forgotten(
-                    &*state.database.connection().await,
-                    &final_path,
-                )
-                .await?;
-            }
+            let fid = crate::telegram::downloader::paths::media_key(&media);
+            let downloaded = state.already_downloaded(&fid, &session.file_ids).await?;
             let image_url = if let Some(thumb) = thumbnail(&media) {
                 let id = state
                     .thumbnail_id

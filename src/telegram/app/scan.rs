@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 use crate::runtime::download_slots::DownloadSlots;
 use crate::telegram::api::{ApiState, ChatScanReport, ScanReport};
 use crate::telegram::config::{ChatConfig, Config};
+use crate::telegram::downloader::paths::media_key;
 use crate::telegram::downloader::{
     download_media_inner, file_extension_value, media_duration_value, media_file_name_value,
     media_file_size_value, media_matches_config, media_resolution_value, media_type_value,
@@ -494,7 +495,7 @@ async fn enqueue_message(
     let Some(permit) = runtime
         .downloads
         .acquire(
-            None,
+            Some(&media_key(&media)),
             || Some(task_cfg.max_download_task),
             shutdown.cancelled(),
         )
@@ -730,7 +731,11 @@ pub(super) async fn run_message_download(
 
     let _permit = runtime
         .downloads
-        .acquire(None, || Some(cfg.max_download_task), shutdown.cancelled())
+        .acquire(
+            Some(&media_key(&media)),
+            || Some(cfg.max_download_task),
+            shutdown.cancelled(),
+        )
         .await
         .context("download interrupted")?;
     let result = download_media_inner(

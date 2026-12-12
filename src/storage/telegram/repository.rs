@@ -80,11 +80,3 @@ pub async fn record_file_id(
     tx.commit().await?;
     Ok(())
 }
-
-pub async fn forget_file_id(db: &Database, id: &str) -> anyhow::Result<()> {
-    db.connection()
-        .await
-        .execute("DELETE FROM telegram_files WHERE file_id=?", [id])
-        .await?;
-    Ok(())
-}

@@ -59,65 +59,16 @@ pub(crate) async fn download_media_inner(
     let temp_path = &paths.temp;
     let final_path = &paths.final_path;
 
-    // Check file_unique_id cache
-    let fid = match &media {
-        Media::Photo(p) => p.id().to_string(),
-        Media::Document(d) => d.id().to_string(),
-        _ => String::new(),
-    };
-    if !fid.is_empty() {
-        let mut cache = file_ids.lock().await;
-        if cache
-            .get(&fid)
-            .is_some_and(|time| *time > web_state.history_cutoff())
-        {
-            // History predates stored media IDs. A durable path override lets
-            // forgotten entries be requested again without resetting other media.
-            let forgotten = crate::telegram::storage::history::was_forgotten(
-                &*web_state.database.connection().await,
-                &final_path.to_string_lossy(),
-            )
-            .await?;
-            if !forgotten {
-                trace!("msg={msg_id}: already downloaded (file_unique_id), skipped");
-                return Ok(false);
-            }
-            cache.remove(&fid);
-            drop(cache);
-            if let Err(error) =
-                crate::telegram::storage::forget_file_id(&web_state.database, &fid).await
-            {
-                warn!("msg={msg_id}: cannot forget file id: {error:#}");
-            }
-        }
-    }
-
-    // Already fully downloaded?
-    match tokio::fs::metadata(final_path).await {
-        Ok(metadata) => {
-            anyhow::ensure!(
-                metadata.is_file(),
-                "download destination is not a file: {}",
-                final_path.display()
-            );
-            trace!("msg={msg_id}: file already exists, marking complete");
-            super::finalize::remember_file_id(msg_id, &fid, file_ids, web_state).await;
-            let size = metadata.len();
-            let transfer_id = web_state
-                .download_started(msg_id, final_path, size, size, &source_name)
-                .await;
-            web_state.download_finished(transfer_id, size, true).await;
-            return Ok(true);
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    let fid = super::paths::media_key(&media);
+    if web_state.already_downloaded(&fid, file_ids).await? {
+        trace!("msg={msg_id}: already downloaded, skipped");
+        return Ok(false);
     }
 
     tokio::fs::create_dir_all(temp_path.parent().unwrap_or(Path::new("."))).await?;
 
     paths.validate_temp()?;
     paths.validate_final()?;
-    crate::migration::relocate_partial(final_path, temp_path, &web_state.database).await?;
 
     let total = match &media {
         Media::Photo(p) => p.size().unwrap_or(0) as u64,
@@ -298,7 +249,7 @@ pub(crate) async fn download_media_inner(
     .await;
 
     if result.is_err() {
-        web_state.download_finished(transfer_id, 0, false).await;
+        web_state.download_finished(transfer_id, 0, None).await;
     }
     result
 }

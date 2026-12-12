@@ -86,7 +86,7 @@ pub(super) async fn clear(State(state): State<Arc<ApiState>>) -> Result<Json<Val
     // `WHERE true` keeps SQLite from reading `ON CONFLICT` as a join clause.
     tx.execute(
         "INSERT INTO telegram_forgotten(path,forgotten_at) \
-         SELECT path,? FROM telegram_history WHERE true \
+         SELECT coalesce(media_key,path),? FROM telegram_history WHERE true \
          ON CONFLICT(path) DO UPDATE SET forgotten_at=excluded.forgotten_at",
         [i64::try_from(now_millis()).unwrap_or(i64::MAX)],
     )

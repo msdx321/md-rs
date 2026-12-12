@@ -164,11 +164,8 @@ async fn write_ordered_chunks(
     let start_chunk = start / chunk_size;
     let workers = receivers.len() as u64;
     let msg_id = progress.msg_id;
-    // Invalidate an old checkpoint before truncating or preallocating a fresh
-    // file, so an interruption cannot make old progress describe new bytes.
-    if start == 0 {
-        write_progress(path, 0, &progress.web_state.database).await?;
-    }
+    // Persist the clamped offset before preallocation can hide a shortened file.
+    write_progress(path, start, &progress.web_state.database).await?;
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
