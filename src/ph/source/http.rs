@@ -192,7 +192,7 @@ impl Fetcher {
         origin: &str,
         range: Option<(u64, Option<u64>)>,
     ) -> anyhow::Result<wreq::Response> {
-        let mut req = self.client.get(url);
+        let mut req = self.client.get(url).header("accept-encoding", "identity");
         if let Some(referer) = origin_of(origin) {
             req = req.header("referer", referer);
         }
@@ -204,7 +204,9 @@ impl Fetcher {
             };
             req = req.header("range", header);
         }
-        let resp = tokio::time::timeout(Duration::from_secs(60), req.send()).await??;
+        let resp = tokio::time::timeout(Duration::from_secs(60), req.send())
+            .await?
+            .map_err(wreq::Error::without_uri)?;
         self.check_current()?;
         let status = resp.status();
         if !matches!(
@@ -213,7 +215,7 @@ impl Fetcher {
                 | wreq::StatusCode::PARTIAL_CONTENT
                 | wreq::StatusCode::RANGE_NOT_SATISFIABLE
         ) {
-            anyhow::bail!("media request for {url}: HTTP {status}");
+            anyhow::bail!("media request: HTTP {status}");
         }
         let error_document = resp
             .headers()
@@ -232,7 +234,7 @@ impl Fetcher {
             });
         anyhow::ensure!(
             !error_document || status == wreq::StatusCode::RANGE_NOT_SATISFIABLE,
-            "media request for {url}: error document instead of media"
+            "media request: error document instead of media"
         );
         Ok(resp)
     }

@@ -121,7 +121,7 @@ impl Fetcher {
         origin: &str,
         range: Option<(u64, Option<u64>)>,
     ) -> anyhow::Result<wreq::Response> {
-        let mut req = self.client.get(url);
+        let mut req = self.client.get(url).header("accept-encoding", "identity");
         if let Some(referer) = origin_of(origin) {
             req = req.header("referer", referer);
         }

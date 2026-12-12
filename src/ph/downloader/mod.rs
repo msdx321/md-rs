@@ -18,6 +18,9 @@ use crate::ph::storage::Record;
 use crate::ph::util::{SpeedTracker, sanitize_filename};
 use crate::runtime::BackgroundTask;
 use crate::runtime::download_limiter::DownloadModule;
+use crate::runtime::video_partial::{
+    PartialSource, Quality, part_path, restart_partial, reusable_partial, source_path,
+};
 use crate::runtime::video_transfer::{self, Outcome};
 
 /// Download one video end to end, updating the task registry and the dedup
@@ -125,15 +128,7 @@ pub(crate) async fn download_video_with(
         return finish_completed(&ctx, &card, &title, &path, size).await;
     }
 
-    let run = download_file(
-        &ctx,
-        &fetch,
-        &id,
-        &resolved.source_url,
-        &origin,
-        &final_path,
-    )
-    .await;
+    let run = download_file(&ctx, &fetch, &id, &resolved, &origin, &final_path).await;
 
     match run {
         Ok(Outcome::Done) => {
@@ -207,48 +202,13 @@ async fn discard_partial(ctx: &AppCtx, id: &str, title: &str) {
         .filter(|task| !task.path.is_empty())
         .map(|task| PathBuf::from(task.path))
         .unwrap_or_else(|| output_path(&ctx.config().save_path, id, title));
+    let _ = tokio::fs::remove_file(part_path(&path).with_extension("part.url")).await;
     let _ = tokio::fs::remove_file(part_path(&path)).await;
     let _ = tokio::fs::remove_file(source_path(&path)).await;
 }
 
 fn output_path(save_path: &Path, id: &str, title: &str) -> PathBuf {
     save_path.join(format!("{id} - {}.mp4", sanitize_filename(title)))
-}
-
-fn part_path(final_path: &Path) -> PathBuf {
-    let mut name = final_path.as_os_str().to_owned();
-    name.push(".part");
-    PathBuf::from(name)
-}
-
-fn source_path(final_path: &Path) -> PathBuf {
-    let mut name = part_path(final_path).into_os_string();
-    name.push(".url");
-    PathBuf::from(name)
-}
-
-/// A fresh resolution may select another quality or file. Only reuse bytes
-/// from the exact same source; expired signed URLs safely restart the transfer.
-async fn prepare_partial(final_path: &Path, source_url: &str) -> anyhow::Result<u64> {
-    let part = part_path(final_path);
-    let source = source_path(final_path);
-    let offset = match tokio::fs::metadata(&part).await {
-        Ok(metadata) => metadata.len(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(error) => return Err(error.into()),
-    };
-    if offset > 0
-        && tokio::fs::read_to_string(&source)
-            .await
-            .is_ok_and(|url| url == source_url)
-    {
-        return Ok(offset);
-    }
-    // Truncate before publishing the new identity, including after a crash.
-    let file = tokio::fs::File::create(&part).await?;
-    file.sync_all().await?;
-    tokio::fs::write(source, source_url).await?;
-    Ok(0)
 }
 
 async fn existing_output(path: &Path) -> Option<(PathBuf, u64)> {
@@ -261,30 +221,42 @@ async fn download_file(
     ctx: &Arc<AppCtx>,
     fetch: &Fetcher,
     id: &str,
-    source_url: &str,
+    resolved: &resolver::ResolvedVideo,
     origin: &str,
     final_path: &Path,
 ) -> anyhow::Result<Outcome> {
     let part = part_path(final_path);
-    let mut offset = prepare_partial(final_path, source_url).await?;
-
-    let response = tokio::select! {
-        biased;
-        state = ctx.transfers.stopped(id) => return Ok(video_transfer::stopped_outcome(state)),
-        response = fetch.media_response(source_url, origin, (offset > 0).then_some((offset, None))) => response?,
+    // Old URL-only sidecars cannot prove which representation was saved.
+    if let Err(error) = tokio::fs::remove_file(part.with_extension("part.url")).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    let source_url = &resolved.source_url;
+    let quality = Quality::Height(resolved.height);
+    let mut partial = reusable_partial(final_path, quality).await?;
+    let response = loop {
+        let offset = partial.as_ref().map_or(0, |(offset, _)| *offset);
+        let response = tokio::select! {
+            biased;
+            state = ctx.transfers.stopped(id) => return Ok(video_transfer::stopped_outcome(state)),
+            response = fetch.media_response(source_url, origin, (offset > 0).then_some((offset, None))) => response?,
+        };
+        if partial
+            .as_ref()
+            .is_some_and(|(offset, source)| !source.continues(&response, *offset))
+        {
+            log::info!("[{id}] partial file belongs to another source file; restarting");
+            partial = None;
+            continue;
+        }
+        break response;
     };
+    let mut offset = partial.as_ref().map_or(0, |(offset, _)| *offset);
     let status = response.status();
     if status == wreq::StatusCode::RANGE_NOT_SATISFIABLE {
-        let complete = response
-            .headers()
-            .get("content-range")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("bytes */"))
-            .and_then(|v| v.parse::<u64>().ok());
-        anyhow::ensure!(
-            offset > 0 && complete == Some(offset),
-            "server rejected the resume offset {offset}"
-        );
+        // A ranged reply has already proved identity and exact length.
+        anyhow::ensure!(offset > 0, "server rejected a full download");
         if !ctx.transfers.begin_terminal_commit(id) {
             return Ok(video_transfer::stopped_outcome(ctx.transfers.control(id)));
         }
@@ -292,25 +264,16 @@ async fn download_file(
         let _ = tokio::fs::remove_file(source_path(final_path)).await;
         return Ok(Outcome::Done);
     }
-    if status == wreq::StatusCode::PARTIAL_CONTENT {
-        let start = response
-            .headers()
-            .get("content-range")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("bytes "))
-            .and_then(|v| v.split_once('-'))
-            .and_then(|(start, _)| start.parse::<u64>().ok());
-        anyhow::ensure!(
-            start == Some(offset),
-            "server returned an unexpected byte range for offset {offset}"
-        );
-    }
+    crate::runtime::video_partial::validate_range(&response, offset)?;
     // A server that ignores `Range` answers 200 and the whole file; restart.
     let resuming = offset > 0 && status == wreq::StatusCode::PARTIAL_CONTENT;
     if !resuming {
         offset = 0;
     }
     let total = video_transfer::content_total(&response, offset);
+    if !resuming {
+        restart_partial(final_path, PartialSource::of(&response, quality, total)).await?;
+    }
     log::debug!(
         "[{id}] transfer starting status={} offset={offset} total={} resuming={resuming}",
         status.as_u16(),

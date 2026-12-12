@@ -570,7 +570,7 @@ mod tests {
         // Mark the prefix as the same standard-quality file the media reply proves.
         let source = serde_json::json!({
             "hd": false,
-            "url_sha256": crate::p91::downloader::url_sha256(&format!("{}/media.mp4", server.url)),
+            "url_sha256": crate::runtime::video_partial::url_sha256(&format!("{}/media.mp4", server.url)),
             "total": 9,
             "etag": "\"fixture\"",
         });
