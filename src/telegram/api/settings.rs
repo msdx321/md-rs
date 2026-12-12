@@ -90,6 +90,11 @@ impl Settings {
                     .take()
                     .map(|filter| filter.trim().to_owned())
                     .filter(|filter| !filter.is_empty());
+                if let Some(filter) = &chat.download_filter {
+                    crate::telegram::filter::Parser::new(filter)
+                        .validate_filter()
+                        .map_err(|error| invalid(&format!("Chat {}: {error}", chat.chat_id)))?;
+                }
             }
         }
         if !(1..=128).contains(&self.max_download_task) {

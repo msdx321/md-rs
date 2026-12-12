@@ -262,6 +262,10 @@ async fn process_chat(
         outstanding_retries.len()
     );
 
+    let filter = prepare_filter(chat_cfg);
+    if let Some(parser) = &filter {
+        parser.validate_filter().map_err(anyhow::Error::msg)?;
+    }
     let (peer, channel_name) = resolve_chat(client, &chat_cfg.chat_id, dialogs).await?;
     if let Some(name) = channel_name {
         runtime
@@ -272,7 +276,6 @@ async fn process_chat(
 
     let mut messages = client.iter_messages(peer);
 
-    let filter_fn = build_filter_fn(chat_cfg);
     let task_cfg = Arc::new(cfg.clone());
     let mut tasks = JoinSet::new();
     let mut history_finished = false;
@@ -348,13 +351,13 @@ async fn process_chat(
             last_id = msg_id;
         }
 
-        if !enqueue_message(
+        match enqueue_message(
             client,
             &task_cfg,
             &chat_cfg.chat_id,
             msg,
             was_retry,
-            filter_fn.as_ref(),
+            filter.as_ref(),
             &live_retry,
             &stats,
             runtime,
@@ -363,7 +366,12 @@ async fn process_chat(
         )
         .await
         {
-            break;
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                scan_error = Some(error);
+                break;
+            }
         }
     }
 
@@ -419,13 +427,13 @@ async fn process_chat(
                     break;
                 }
                 stats.scanned.fetch_add(1, Ordering::Relaxed);
-                if !enqueue_message(
+                match enqueue_message(
                     client,
                     &task_cfg,
                     &chat_cfg.chat_id,
                     msg,
                     true,
-                    filter_fn.as_ref(),
+                    filter.as_ref(),
                     &live_retry,
                     &stats,
                     runtime,
@@ -434,9 +442,12 @@ async fn process_chat(
                 )
                 .await
                 {
-                    retries_finished = false;
-                    break;
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => scan_error = Some(error),
                 }
+                retries_finished = false;
+                break;
             }
             if !retries_finished {
                 break;
@@ -462,34 +473,42 @@ async fn enqueue_message(
     chat_id: &str,
     msg: grammers_client::message::Message,
     was_retry: bool,
-    filter_fn: &(dyn Fn(&grammers_client::message::Message) -> bool + Send + Sync),
+    filter: Option<&Parser>,
     live_retry: &Arc<Mutex<HashSet<i32>>>,
     stats: &Arc<ChatStats>,
     runtime: &DownloadRuntime,
     shutdown: &Shutdown,
     tasks: &mut JoinSet<()>,
-) -> bool {
+) -> anyhow::Result<bool> {
     let msg_id = msg.id();
     let Some(media) = msg.media() else {
         if was_retry {
             live_retry.lock().await.remove(&msg_id);
         }
-        return true;
+        return Ok(true);
     };
     if !media_matches_config(&media, task_cfg) {
         trace!("chat={chat_id} msg={msg_id}: media type not in config, skipped");
         if was_retry {
             live_retry.lock().await.remove(&msg_id);
         }
-        return true;
+        return Ok(true);
     }
 
-    if !filter_fn(&msg) {
+    if let Some(parser) = filter
+        && !matches!(
+            parser
+                .parse(&MessageVars(&msg))
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("filter failed for message {msg_id}"))?,
+            Value::Bool(true)
+        )
+    {
         trace!("chat={chat_id} msg={msg_id}: filtered out");
         if was_retry {
             live_retry.lock().await.remove(&msg_id);
         }
-        return true;
+        return Ok(true);
     }
 
     let Some(permit) = runtime
@@ -501,7 +520,7 @@ async fn enqueue_message(
         )
         .await
     else {
-        return false;
+        return Ok(false);
     };
 
     let client = client.clone();
@@ -549,7 +568,7 @@ async fn enqueue_message(
         }
     });
     drain_finished_tasks(tasks);
-    true
+    Ok(true)
 }
 
 async fn fetch_retry_batch(
@@ -829,26 +848,6 @@ fn drain_finished_tasks(tasks: &mut JoinSet<()>) {
 /// Filter literals are independent of the directory naming format.
 fn prepare_filter(chat_cfg: &ChatConfig) -> Option<Parser> {
     chat_cfg.download_filter.as_deref().map(Parser::new)
-}
-
-fn build_filter_fn(
-    chat_cfg: &ChatConfig,
-) -> Box<dyn Fn(&grammers_client::message::Message) -> bool + Send + Sync> {
-    let Some(parser) = prepare_filter(chat_cfg) else {
-        return Box::new(|_| true);
-    };
-
-    Box::new(move |msg| {
-        let vars = MessageVars(msg);
-        match parser.parse(&vars) {
-            Ok(Value::Bool(b)) => b,
-            Ok(_) => false,
-            Err(e) => {
-                warn!("filter parse error for msg {}: {e}", msg.id());
-                false
-            }
-        }
-    })
 }
 
 struct MessageVars<'a>(&'a grammers_client::message::Message);

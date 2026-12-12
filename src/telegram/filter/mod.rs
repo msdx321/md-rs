@@ -123,7 +123,7 @@ impl<'a> Lexer<'a> {
             match self.next_char() {
                 Some(c) if c == quote => break,
                 Some(c) => s.push(c),
-                None => break,
+                None => return Token::Invalid("unterminated string".into()),
             }
         }
         Token::Str(s)
@@ -135,12 +135,12 @@ impl<'a> Lexer<'a> {
             match self.next_char() {
                 Some('\'') => break,
                 Some(c) => s.push(c),
-                None => break,
+                None => return Token::Invalid("unterminated regex".into()),
             }
         }
         match Regex::new(&s) {
             Ok(re) => Token::ReStr(re),
-            Err(_) => Token::Str(s), // fallback: treat as plain string
+            Err(error) => Token::Invalid(error.to_string()),
         }
     }
 
@@ -320,6 +320,13 @@ impl Parser {
         }
     }
 
+    pub fn validate_filter(&self) -> Result<(), String> {
+        if self.expr.as_ref().map_err(Clone::clone)?.kind()? != Kind::Bool {
+            return Err("filter must return a boolean".into());
+        }
+        Ok(())
+    }
+
     pub fn parse(&self, vars: &impl VarLookup) -> Result<Value, String> {
         self.expr.as_ref().map_err(Clone::clone)?.eval(vars)
     }
@@ -353,7 +360,64 @@ enum BinaryOp {
     Div,
 }
 
+#[derive(PartialEq)]
+enum Kind {
+    Number,
+    Text,
+    Pattern,
+    Date,
+    Bool,
+}
+
 impl Expr {
+    // Validate without evaluating against a fabricated message. A divisor,
+    // for example, can depend on the actual file size.
+    fn kind(&self) -> Result<Kind, String> {
+        use BinaryOp::*;
+        use Kind::*;
+        match self {
+            Self::Literal(value) => Ok(match value {
+                Value::Int(_) | Value::Float(_) => Number,
+                Value::Str(_) => Text,
+                Value::ReStr(_) => Pattern,
+                Value::DateTime(_) => Date,
+                Value::Bool(_) => Bool,
+            }),
+            Self::Var(name) => match name.as_str() {
+                "message_date" => Ok(Date),
+                "message_caption" | "caption" | "sender_name" | "media_type" | "file_extension"
+                | "media_file_name" | "file_name" => Ok(Text),
+                "message_id"
+                | "id"
+                | "sender_id"
+                | "message_thread_id"
+                | "topic_id"
+                | "reply_to_message_id"
+                | "media_file_size"
+                | "file_size"
+                | "media_duration"
+                | "media_width"
+                | "media_height" => Ok(Number),
+                _ => Err(format!("undefined variable: {name}")),
+            },
+            Self::UnaryMinus(expr) => match expr.kind()? {
+                Number => Ok(Number),
+                _ => Err("cannot negate non-numeric value".into()),
+            },
+            Self::Binary { left, op, right } => match (left.kind()?, op, right.kind()?) {
+                (Bool, Or | And, Bool) => Ok(Bool),
+                (Number, Add | Sub | Mul | Div, Number) => Ok(Number),
+                (Text, Eq | Ne, Pattern) | (Pattern, Eq | Ne, Text) => Ok(Bool),
+                (a, Eq | Ne | Gt | Ge | Lt | Le, b)
+                    if a == b && matches!(a, Number | Text | Date) =>
+                {
+                    Ok(Bool)
+                }
+                _ => Err(format!("invalid operands for {op:?}")),
+            },
+        }
+    }
+
     fn eval(&self, vars: &impl VarLookup) -> Result<Value, String> {
         match self {
             Expr::Literal(value) => Ok(value.clone()),
@@ -381,6 +445,9 @@ impl Expr {
                     | BinaryOp::Ge
                     | BinaryOp::Le => compare(&left, *op, &right),
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+                        if matches!(op, BinaryOp::Div) && as_f64(&right) == 0.0 {
+                            return Err("division by zero".into());
+                        }
                         arithmetic(&left, *op, &right)
                     }
                 })
@@ -662,12 +729,7 @@ fn arithmetic(left: &Value, op: BinaryOp, right: &Value) -> Value {
         BinaryOp::Add => l + r,
         BinaryOp::Sub => l - r,
         BinaryOp::Mul => l * r,
-        BinaryOp::Div => {
-            if r == 0.0 {
-                return Value::Float(f64::NAN);
-            }
-            l / r
-        }
+        BinaryOp::Div => l / r,
         _ => return Value::Int(0),
     };
     if result.fract() == 0.0 && result.is_finite() {
