@@ -14,8 +14,8 @@ env:
   DOCKER_NAMESPACE: ${{ secrets.DOCKER_HUB_USERNAME || github.repository_owner }}
 
 concurrency:
-  # Serialize runs for the same commit; only tag pushes publish images.
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  # Tags on the same commit can reuse the first publication without waiting on main.
+  group: ${{ github.workflow }}-${{ github.ref_type == 'tag' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -25,7 +25,6 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       commit: ${{ steps.plan.outputs.commit }}
-      environment: ${{ steps.plan.outputs.environment }}
       validated: ${{ steps.reuse.outputs.validated }}
     steps:
       - uses: actions/checkout@v7
@@ -34,9 +33,6 @@ jobs:
         run: |
           echo "IMAGE=docker.io/${DOCKER_NAMESPACE,,}/md-rs" >> "$GITHUB_ENV"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          definition=$(awk '/^# Application build$/ {exit} {print}' Dockerfile | sha256sum | cut -d ' ' -f 1)
-          echo "environment=$definition" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
           registry: docker.io
@@ -49,74 +45,40 @@ jobs:
         run: |
           digest=$(bash .github/scripts/find-validated-image.sh)
           echo "validated=$digest" >> "$GITHUB_OUTPUT"
-          {
-            echo "### Release plan"
-            if [[ -n "$digest" ]]; then
-              echo "Reuse the already-validated image for $COMMIT ($digest); skip Rust checks and builds."
-            else
-              echo "No reusable published image for $COMMIT. This is normal for a new release, not a build failure."
-              echo "Run Rust checks, build or restore tested binaries, then package and publish containers."
-            fi
-            echo ""
-            echo "This lookup is separate from the build-environment, Cargo, binary, and Docker-layer caches."
-          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$digest" ]]; then
+            echo "Reuse validated image $digest for $COMMIT." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Run Rust checks and build both architectures for $COMMIT." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   check:
     name: Rust checks
     needs: plan
-    # Release preparation commits are checked by the tag run.
+    # PRs and branches skip planning. Release preparation is checked by the tag run.
     if: >-
-      !cancelled() &&
-      ((needs.plan.result == 'skipped' &&
-        !(github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') &&
-          startsWith(github.event.head_commit.message, 'chore(release):'))) ||
-       (needs.plan.result == 'success' && needs.plan.outputs.validated == ''))
+      !cancelled() && !failure() && needs.plan.outputs.validated == '' &&
+      !(github.event_name == 'push' && github.ref_type == 'branch' &&
+        startsWith(github.event.head_commit.message, 'chore(release):'))
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: read
     env:
+      RUSTUP_TOOLCHAIN: '1.98'
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
-      - uses: docker/login-action@v4
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: ./.github/actions/build-environment
-        id: environment
-        with:
-          arch: amd64
-      - name: Configure build environment
-        env:
-          IMAGE: ${{ steps.environment.outputs.image }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/cargo-home"
-          echo "CARGO_HOME=$RUNNER_TEMP/cargo-home" >> "$GITHUB_ENV"
-          echo "BUILD_ENV_IMAGE=$IMAGE" >> "$GITHUB_ENV"
-      - run: bash .github/scripts/in-build-env.sh cargo fmt --all -- --check
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --no-self-update
+      - run: cargo fmt --all -- --check
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: rust-checks
-          cmd-format: bash .github/scripts/in-build-env.sh {0}
-          env-vars: BUILD_ENV_IMAGE
           cache-bin: false
-          cache-workspace-crates: true
-          cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' }}
-      - run: bash .github/scripts/in-build-env.sh cargo clippy --locked --all-targets --all-features -- -D warnings
-      - run: bash .github/scripts/in-build-env.sh cargo test --locked --all-targets --all-features
+          save-if: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --all-targets --all-features
 
   build:
     name: Binary and container (${{ matrix.arch }})
     needs: plan
-    if: needs.plan.outputs.validated == ''
-    permissions:
-      contents: read
-      packages: write
+    if: needs.plan.result == 'success' && needs.plan.outputs.validated == ''
     strategy:
       fail-fast: false
       matrix:
@@ -131,97 +93,35 @@ jobs:
       # Keep the secret-derived image name within this job: GitHub drops it from job outputs.
       - name: Set image name
         run: echo "IMAGE=docker.io/${DOCKER_NAMESPACE,,}/md-rs" >> "$GITHUB_ENV"
-      - name: Restore tested binary
-        id: binary
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/release-output
-          # No fallback: skipping compilation/tests requires identical inputs.
-          # GitHub caches are ref-scoped: this mainly helps retries of the same tag.
-          key: release-binary-${{ matrix.arch }}-${{ needs.plan.outputs.environment }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'build.rs', 'src/**', 'web/**', '.cargo/**', 'rust-toolchain*', '.github/scripts/build-release.sh', '.github/scripts/in-build-env.sh') }}
-      - uses: docker/login-action@v4
-        if: steps.binary.outputs.cache-hit != 'true'
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: ./.github/actions/build-environment
-        id: environment
-        if: steps.binary.outputs.cache-hit != 'true'
-        with:
-          arch: ${{ matrix.arch }}
-          publish: 'true'
-      - name: Configure build environment
-        if: steps.binary.outputs.cache-hit != 'true'
-        env:
-          BUILD_IMAGE: ${{ steps.environment.outputs.image }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/cargo-home"
-          echo "CARGO_HOME=$RUNNER_TEMP/cargo-home" >> "$GITHUB_ENV"
-          echo "BUILD_ENV_IMAGE=$BUILD_IMAGE" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@v2
-        if: steps.binary.outputs.cache-hit != 'true'
-        with:
-          shared-key: rust-release
-          cmd-format: bash .github/scripts/in-build-env.sh {0}
-          env-vars: BUILD_ENV_IMAGE
-          cache-bin: false
-          cache-workspace-crates: true
-          cache-on-failure: true
-          save-if: 'true'
-      - name: Test and compile release binary
-        if: steps.binary.outputs.cache-hit != 'true'
-        run: bash .github/scripts/build-release.sh
-      - name: Summarize binary reuse
-        env:
-          CACHE_HIT: ${{ steps.binary.outputs.cache-hit }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          {
-            echo "### Release binary ($ARCH)"
-            if [[ "$CACHE_HIT" == true ]]; then
-              echo "Exact binary cache hit: restored a tested binary; skipped compilation and release tests."
-            else
-              echo "Exact binary cache miss: ran release tests and compiled the binary using the Cargo cache when available."
-            fi
-            echo "Docker packaging uses this binary directly and caches runtime layers separately."
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Save tested binary
-        if: steps.binary.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ runner.temp }}/release-output
-          key: ${{ steps.binary.outputs.cache-primary-key }}
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
           registry: docker.io
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-      - name: Package tested binary into container (no Rust compilation)
+      - name: Build, test and push by digest
         id: build
         uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/${{ matrix.arch }}
-          build-contexts: |
-            builder=${{ runner.temp }}/release-output
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ needs.plan.outputs.commit }}
+          # Keep cargo-chef layers across tags, which cannot share Actions caches.
           cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}
-          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }},mode=max,compression=zstd
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }},mode=max,compression=zstd,ignore-error=true
       - name: Export digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          mkdir -p "$RUNNER_TEMP/digests"
-          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "$DIGEST" > "$RUNNER_TEMP/${{ matrix.arch }}.digest"
       - uses: actions/upload-artifact@v7
         with:
           name: digests-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digests/*
+          path: ${{ runner.temp }}/${{ matrix.arch }}.digest
           if-no-files-found: error
           retention-days: 1
 
@@ -229,7 +129,7 @@ jobs:
     name: Publish multi-platform container
     needs: [plan, check, build]
     if: >-
-      always() && !cancelled() && needs.plan.result == 'success' &&
+      !cancelled() && needs.plan.result == 'success' &&
       (needs.plan.outputs.validated != '' ||
        (needs.build.result == 'success' && needs.check.result == 'success'))
     runs-on: ubuntu-24.04
@@ -244,7 +144,6 @@ jobs:
           path: ${{ runner.temp }}/digests
           pattern: digests-*
           merge-multiple: true
-      - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
           registry: docker.io
@@ -256,9 +155,9 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=validated-${{ env.COMMIT }}
-            type=semver,pattern={{version}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-            type=semver,pattern={{major}}.{{minor}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-            type=sha,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
       - name: Publish manifest
         env:
           METADATA: ${{ steps.meta.outputs.json }}
@@ -272,7 +171,10 @@ jobs:
           else
             args+=(--annotation "index:org.opencontainers.image.revision=$COMMIT")
             args+=(--annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY")
-            for digest in "$RUNNER_TEMP"/digests/*; do args+=("$IMAGE@sha256:${digest##*/}"); done
+            for arch in amd64 arm64; do
+              read -r digest < "$RUNNER_TEMP/digests/$arch.digest"
+              args+=("$IMAGE@$digest")
+            done
           fi
           docker buildx imagetools create "${args[@]}"
 
