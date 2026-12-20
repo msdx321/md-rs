@@ -70,11 +70,8 @@ pub(crate) async fn download_media_inner(
     paths.validate_temp()?;
     paths.validate_final()?;
 
-    let total = match &media {
-        Media::Photo(p) => p.size().unwrap_or(0) as u64,
-        Media::Document(d) => d.size().unwrap_or(0) as u64,
-        _ => 0,
-    };
+    let expected_size = media.size().map(|size| size as u64);
+    let total = expected_size.unwrap_or_default();
     let existing = resume_offset(temp_path, total, &web_state.database).await?;
     let transfer_id = web_state
         .download_started(msg_id, final_path, existing, total, &source_name)
@@ -149,17 +146,17 @@ pub(crate) async fn download_media_inner(
                 pb.set_position(downloaded);
             }
 
+            let progress = DownloadProgress {
+                pb: &pb,
+                web_state,
+                transfer_id,
+                msg_id,
+            };
             if total == 0 {
                 if !wait_paused(web_state, shutdown).await {
                     pb.finish_and_clear();
                     break;
                 }
-                let progress = DownloadProgress {
-                    pb: &pb,
-                    web_state,
-                    transfer_id,
-                    msg_id,
-                };
                 let outcome =
                     download_unknown_size(client, &media, temp_path, &progress, shutdown).await;
                 if let Err(e) = outcome {
@@ -172,14 +169,7 @@ pub(crate) async fn download_media_inner(
                     discard_partial(&paths, &web_state.database).await;
                     continue;
                 }
-                pb.set_position(total);
             } else if total > downloaded {
-                let progress = DownloadProgress {
-                    pb: &pb,
-                    web_state,
-                    transfer_id,
-                    msg_id,
-                };
                 if let Err(e) = download_concurrent(
                     client,
                     &media,
@@ -211,13 +201,8 @@ pub(crate) async fn download_media_inner(
             pb.finish_and_clear();
             drop(pb);
 
-            let actual = tokio::fs::metadata(temp_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
-
-            if total > 0 && actual != total {
-                debug!("msg={msg_id}: size mismatch ({actual} vs {total})");
+            let actual = tokio::fs::metadata(temp_path).await?.len();
+            if expected_size.is_some_and(|size| actual != size) {
                 discard_partial(&paths, &web_state.database).await;
                 last_err = Some(anyhow::anyhow!("size mismatch ({actual} vs {total})"));
                 continue;

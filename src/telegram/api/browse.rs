@@ -17,6 +17,7 @@ use super::{ApiState, ChatTarget};
 use crate::telegram::downloader::{
     media_duration_value, media_file_size_value, media_resolution_value, message_date_value,
 };
+use crate::telegram::flood::{FileRequest, file_stream};
 
 const PAGE_SIZE: usize = 24;
 const MAX_THUMB_BYTES: usize = 128 * 1024;
@@ -228,26 +229,24 @@ pub(super) async fn image(
         .cloned()
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "Preview expired. Reload the chat."))?;
     let result = tokio::time::timeout(Duration::from_secs(20), async {
-        // Cached/stripped thumbnails are already in the message. Reserve the
-        // advertised size before fetching network-backed thumbnails.
-        if thumb.to_raw_input_location().is_some() {
-            state
-                .download_limiter
-                .acquire(
-                    crate::runtime::download_limiter::DownloadModule::Telegram,
-                    thumb.size(),
-                )
-                .await;
-        }
-        let mut download = session.client.iter_download(&thumb);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = download.next().await? {
-            anyhow::ensure!(
-                bytes.len() + chunk.len() <= MAX_THUMB_BYTES,
-                "thumbnail too large"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
+        // Inline thumbnails need neither network bandwidth nor a flood wait.
+        let bytes = if let Some(bytes) = thumb.to_data() {
+            bytes
+        } else {
+            let size = thumb.size();
+            // A valid thumbnail fits in one 512 KiB request. Grammers treats
+            // a short reply as EOF, even if it is shorter than advertised.
+            let open = || file_stream(session.client.iter_download(&thumb));
+            let stream = open();
+            tokio::pin!(stream);
+            let bytes = state
+                .next_file_chunk(stream.as_mut(), open, FileRequest::Thumbnail(size))
+                .await?
+                .unwrap_or_default();
+            anyhow::ensure!(bytes.len() == size, "thumbnail size mismatch");
+            bytes
+        };
+        anyhow::ensure!(bytes.len() <= MAX_THUMB_BYTES, "thumbnail too large");
         anyhow::ensure!(!bytes.is_empty(), "thumbnail is empty");
         Ok::<_, anyhow::Error>(bytes)
     })

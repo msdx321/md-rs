@@ -132,6 +132,7 @@ fn valid_invite_hash(hash: &str) -> bool {
 pub struct ApiState {
     common: watch::Receiver<crate::configuration::app::Config>,
     pub(crate) download_limiter: Arc<crate::runtime::download_limiter::DownloadLimiter>,
+    pub(super) file_wait: super::flood::FileWait,
     pub(crate) download_cancel: Mutex<CancellationToken>,
     pub(crate) cancelling: AtomicBool,
     pub(crate) config_update: Mutex<()>,
@@ -303,6 +304,7 @@ impl ApiState {
         Ok(Self {
             common,
             download_limiter,
+            file_wait: Default::default(),
             login: login::new(),
             download_cancel: Mutex::new(CancellationToken::new()),
             cancelling: AtomicBool::new(false),
@@ -401,12 +403,16 @@ impl ApiState {
         self.channel_names.lock().await.get(&key).cloned()
     }
 
+    pub(super) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
     pub async fn wait_if_paused(&self) {
-        if !self.paused.load(Ordering::Relaxed) {
+        if !self.is_paused() {
             return;
         }
         let mut pause_rx = self.pause_tx.subscribe();
-        while self.paused.load(Ordering::Relaxed) {
+        while self.is_paused() {
             if pause_rx.changed().await.is_err() {
                 break;
             }

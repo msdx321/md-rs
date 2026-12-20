@@ -58,32 +58,6 @@ pub(crate) async fn wait_paused(web_state: &ApiState, shutdown: &Shutdown) -> bo
     }
 }
 
-/// Seconds to wait for a FLOOD_WAIT error, or `None` if `err` is not one.
-///
-/// Grammers renders flood waits as `... (value: 225)`; the raw Telegram
-/// error type is `FLOOD_WAIT_N`. Defaults to 60 s when the number can't be
-/// read, so we never retry too eagerly.
-pub(crate) fn flood_wait_secs(err: &str) -> Option<u64> {
-    if !err.contains("FLOOD_WAIT") {
-        return None;
-    }
-    for needle in ["value:", "FLOOD_WAIT_"] {
-        if let Some((_, rest)) = err.split_once(needle) {
-            let digits: String = rest
-                .trim_start()
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(n) = digits.parse::<u64>()
-                && n > 0
-            {
-                return Some(n);
-            }
-        }
-    }
-    Some(60)
-}
-
 /// Sleep for `dur`, returning early (`true`) if `shutdown` is tripped.
 pub(crate) async fn sleep_cancellable(shutdown: &Shutdown, dur: Duration) -> bool {
     tokio::select! {

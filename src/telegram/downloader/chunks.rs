@@ -1,15 +1,16 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use futures_util::{Stream, StreamExt};
+use futures_util::Stream;
 use grammers_client::Client;
 use grammers_client::media::Media;
+use grammers_mtsender::InvocationError;
 use log::{debug, trace};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::runtime::download_limiter::DownloadModule;
 use crate::telegram::api::ApiState;
@@ -19,7 +20,8 @@ use super::progress::{
     DOWNLOAD_CHUNK_SIZE, DownloadProgress, PROGRESS_REPORT_INTERVAL, report_download_progress,
     write_progress,
 };
-use crate::telegram::app::{Shutdown, flood_wait_secs, sleep_cancellable, wait_paused};
+use crate::telegram::app::{Shutdown, sleep_cancellable};
+use crate::telegram::flood::{FileRequest, file_stream};
 
 const RETRY_DELAY_SECS: u64 = 5;
 const CHUNK_RETRY_LIMIT: u32 = 3;
@@ -65,9 +67,8 @@ pub(super) async fn download_concurrent(
     // Each striped worker has a bounded queue, consumed in file order. A slow
     // chunk therefore cannot make faster workers buffer the rest of the file.
     let mut receivers = Vec::with_capacity(workers as usize);
-    // Set by the first worker to fail so its peers stop fetching after their
-    // current chunk instead of downloading data that will be discarded.
-    let abort = Arc::new(AtomicBool::new(false));
+    // A failed stripe must also wake peers sleeping on a Telegram flood wait.
+    let abort = CancellationToken::new();
     let mut tasks = JoinSet::new();
 
     for worker in 0..workers {
@@ -85,26 +86,23 @@ pub(super) async fn download_concurrent(
             // ends grammers' stream early) only affects that one piece.
             let mut idx = start_chunk + worker;
             while idx < total_chunks {
-                if abort.load(Ordering::Relaxed) || shutdown.is_cancelled() {
-                    break;
-                }
-                if !wait_paused(&web_state, &shutdown).await {
-                    break;
-                }
                 let offset = idx * chunk_size;
                 let expected = (total - offset).min(chunk_size);
-                match fetch_chunk(
-                    &client, &media, msg_id, idx, expected, &web_state, &shutdown,
-                )
-                .await
-                {
+                let result = tokio::select! {
+                    biased;
+                    _ = abort.cancelled() => break,
+                    result = fetch_chunk(
+                        &client, &media, msg_id, idx, expected, &web_state, &shutdown,
+                    ) => result,
+                };
+                match result {
                     Ok(chunk) => {
                         if send_chunk(&tx, chunk, &shutdown).await.is_err() {
                             break; // receiver gone or shutdown requested
                         }
                     }
                     Err(e) => {
-                        abort.store(true, Ordering::Relaxed);
+                        abort.cancel();
                         return Err(e);
                     }
                 }
@@ -269,17 +267,15 @@ async fn fetch_chunk(
                 .iter_download(media)
                 .chunk_size(request_size as i32)
                 .skip_chunks(skip);
-            futures_util::stream::try_unfold(stream, |mut stream| async move {
-                Ok::<_, anyhow::Error>(stream.next().await?.map(|chunk| (chunk, stream)))
-            })
+            file_stream(stream)
         },
     )
     .await
 }
 
-/// The factory is the transport boundary: each retry opens a new reader. Budget,
-/// pause, size validation, retry limits and cancellation stay in this one loop.
-async fn fetch_chunk_with<S: Stream<Item = anyhow::Result<Vec<u8>>>>(
+/// A transient failure restarts this chunk. A flood wait only repeats the
+/// affected RPC, keeping any smaller pieces already read in this attempt.
+async fn fetch_chunk_with<S: Stream<Item = Result<Vec<u8>, InvocationError>>>(
     msg_id: i32,
     idx: u64,
     expected: u64,
@@ -287,95 +283,90 @@ async fn fetch_chunk_with<S: Stream<Item = anyhow::Result<Vec<u8>>>>(
     shutdown: &Shutdown,
     mut open: impl FnMut(u64, i32) -> S,
 ) -> anyhow::Result<Vec<u8>> {
-    let mut backoff = 0u64;
-    let mut last_err: Option<anyhow::Error> = None;
-    for attempt in 0..CHUNK_RETRY_LIMIT {
+    let mut attempt = 1;
+    loop {
         if shutdown.is_cancelled() {
-            break;
+            anyhow::bail!("download interrupted");
         }
-        let delay = std::mem::take(&mut backoff);
-        if delay > 0 && sleep_cancellable(shutdown, Duration::from_secs(delay)).await {
-            break;
-        }
-        // Keep the on-disk checkpoint size unchanged, but request smaller
-        // pieces at low rates so parallel workers cannot bypass the budget.
-        let request_size = web_state
-            .download_limiter
-            .limit(DownloadModule::Telegram)
-            .map_or(DOWNLOAD_CHUNK_SIZE, |rate| {
-                (rate / 10)
-                    .clamp(4096, DOWNLOAD_CHUNK_SIZE)
-                    .next_power_of_two()
-            });
+        let request_size = request_size(web_state);
+        let mut skip = i32::try_from(idx * (DOWNLOAD_CHUNK_SIZE / request_size))?;
         trace!(
-            "msg={msg_id}: fetching chunk={idx} attempt={}/{} expected_bytes={expected} request_bytes={request_size}",
-            attempt + 1,
-            CHUNK_RETRY_LIMIT
+            "msg={msg_id}: fetching chunk={idx} attempt={attempt}/{CHUNK_RETRY_LIMIT} expected_bytes={expected} request_bytes={request_size}"
         );
-        let stream = open(
-            request_size,
-            i32::try_from(idx * (DOWNLOAD_CHUNK_SIZE / request_size))?,
-        );
+        let stream = open(request_size, skip);
         tokio::pin!(stream);
-        let result: anyhow::Result<Option<Vec<u8>>> = tokio::select! {
-            r = async {
-                let mut data = Vec::with_capacity(expected as usize);
-                while (data.len() as u64) < expected {
-                    let amount = request_size.min(expected - data.len() as u64);
-                    web_state.download_limiter.acquire(DownloadModule::Telegram, amount as usize).await;
-                    anyhow::ensure!(wait_paused(web_state, shutdown).await, "download interrupted");
-                    let Some(chunk) = stream.next().await.transpose()? else { break; };
-                    let short = (chunk.len() as u64) < amount;
-                    data.extend_from_slice(&chunk);
-                    if short { break; }
+        let read = async {
+            let mut data = Vec::new();
+            while (data.len() as u64) < expected {
+                let amount = request_size.min(expected - data.len() as u64);
+                let Some(chunk) = web_state
+                    .next_file_chunk(
+                        stream.as_mut(),
+                        || open(request_size, skip),
+                        FileRequest::Download(amount as usize),
+                    )
+                    .await?
+                else {
+                    break;
+                };
+                // The normal case is one RPC per checkpoint chunk. Hand its
+                // buffer straight to the writer instead of copying 512 KiB.
+                if data.is_empty() && chunk.len() as u64 == expected {
+                    return Ok(chunk);
                 }
-                Ok(Some(data))
-            } => r,
-            _ = shutdown.cancelled() => break,
+                if data.is_empty() {
+                    data.reserve_exact(expected as usize);
+                }
+                let short = (chunk.len() as u64) < amount;
+                data.extend_from_slice(&chunk);
+                if short {
+                    break;
+                }
+                skip += 1;
+            }
+            anyhow::ensure!(
+                data.len() as u64 == expected,
+                "short read: {} vs {expected} bytes",
+                data.len()
+            );
+            Ok::<_, anyhow::Error>(data)
         };
-        match result {
-            Ok(Some(chunk)) if chunk.len() as u64 == expected => return Ok(chunk),
-            Ok(Some(chunk)) => {
-                debug!(
-                    "msg={msg_id}: chunk {idx}: short read {} B (expected {expected}), attempt {}/{}",
-                    chunk.len(),
-                    attempt + 1,
-                    CHUNK_RETRY_LIMIT
-                );
-                last_err = Some(anyhow::anyhow!(
-                    "chunk {idx} short: {} vs {expected} bytes",
-                    chunk.len()
-                ));
-                backoff = RETRY_DELAY_SECS;
-            }
-            Ok(None) => {
-                debug!(
-                    "msg={msg_id}: chunk {idx}: stream ended early, attempt {}/{}",
-                    attempt + 1,
-                    CHUNK_RETRY_LIMIT
-                );
-                last_err = Some(anyhow::anyhow!("chunk {idx} stream ended early"));
-                backoff = RETRY_DELAY_SECS;
-            }
-            Err(e) => {
-                backoff = flood_wait_secs(&e.to_string()).unwrap_or(RETRY_DELAY_SECS);
-                debug!(
-                    "msg={msg_id}: chunk {idx}: fetch error: {e}; attempt {}/{} backoff={backoff}s",
-                    attempt + 1,
-                    CHUNK_RETRY_LIMIT
-                );
-                last_err = Some(anyhow::anyhow!("chunk {idx}: {e}"));
-            }
+        let error = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => anyhow::bail!("download interrupted"),
+            result = read => match result {
+                Ok(data) => return Ok(data),
+                Err(error) => error,
+            },
+        };
+        if attempt == CHUNK_RETRY_LIMIT {
+            anyhow::bail!("chunk {idx}: {error}");
         }
+        debug!(
+            "msg={msg_id}: chunk {idx}: {error}, attempt {attempt}/{CHUNK_RETRY_LIMIT}, retrying in {RETRY_DELAY_SECS}s"
+        );
+        if sleep_cancellable(shutdown, Duration::from_secs(RETRY_DELAY_SECS)).await {
+            anyhow::bail!("download interrupted");
+        }
+        attempt += 1;
     }
-    if shutdown.is_cancelled() {
-        return Err(anyhow::anyhow!("download interrupted"));
-    }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("chunk {idx} failed after retries")))
 }
 
-/// Unknown-size media cannot use the resumable chunk writer, but still shares
-/// the bandwidth budget and responds to pause/shutdown between requests.
+// Keep checkpoints at 512 KiB, but use smaller aligned requests at low rates.
+// The size stays fixed while reopening a reader at a sub-chunk offset.
+fn request_size(state: &ApiState) -> u64 {
+    state
+        .download_limiter
+        .limit(DownloadModule::Telegram)
+        .map_or(DOWNLOAD_CHUNK_SIZE, |rate| {
+            (rate / 10)
+                .clamp(4096, DOWNLOAD_CHUNK_SIZE)
+                .next_power_of_two()
+        })
+}
+
+/// Unknown-size media cannot resume across transfers. Within a transfer,
+/// keep the bytes already written when a Telegram request must be repeated.
 pub(super) async fn download_unknown_size(
     client: &Client,
     media: &Media,
@@ -386,41 +377,60 @@ pub(super) async fn download_unknown_size(
     let msg_id = progress.msg_id;
     debug!("msg={msg_id}: starting non-resumable transfer (unknown size)");
     let mut file = tokio::fs::File::create(path).await?;
-    let request_size = progress
-        .web_state
-        .download_limiter
-        .limit(DownloadModule::Telegram)
-        .map_or(DOWNLOAD_CHUNK_SIZE, |rate| {
-            (rate / 10)
-                .clamp(4096, DOWNLOAD_CHUNK_SIZE)
-                .next_power_of_two()
-        });
-    let mut stream = client.iter_download(media).chunk_size(request_size as i32);
+    let state = progress.web_state;
+    let size = request_size(state);
+    let open = |skip| {
+        file_stream(
+            client
+                .iter_download(media)
+                .chunk_size(size as i32)
+                .skip_chunks(skip),
+        )
+    };
+    let stream = open(0);
+    tokio::pin!(stream);
     let mut downloaded = 0;
     let started = Instant::now();
+    let mut last_reported = started;
     let outcome: anyhow::Result<()> = async {
-    loop {
-        let chunk = tokio::select! {
-            result = async {
-                progress.web_state.download_limiter.acquire(DownloadModule::Telegram, request_size as usize).await;
-                anyhow::ensure!(wait_paused(progress.web_state, shutdown).await, "download interrupted");
-                Ok::<_, anyhow::Error>(stream.next().await?)
-            } => result?,
-            _ = shutdown.cancelled() => anyhow::bail!("download interrupted"),
-        };
-        let Some(chunk) = chunk else {
-            break;
-        };
-        file.write_all(&chunk).await?;
-        downloaded += chunk.len() as u64;
-        trace!(
-            "msg={msg_id}: wrote chunk bytes={} downloaded={downloaded}",
-            chunk.len()
+        loop {
+            let skip = i32::try_from(downloaded / size)?;
+            let read = state.next_file_chunk(
+                stream.as_mut(),
+                || open(skip),
+                FileRequest::Download(size as usize),
+            );
+            let chunk = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => anyhow::bail!("download interrupted"),
+                result = read => result?,
+            };
+            let Some(chunk) = chunk else {
+                break;
+            };
+            file.write_all(&chunk).await?;
+            downloaded += chunk.len() as u64;
+            trace!(
+                "msg={msg_id}: wrote chunk bytes={} downloaded={downloaded}",
+                chunk.len()
+            );
+            if last_reported.elapsed() >= PROGRESS_REPORT_INTERVAL {
+                report_download_progress(progress, 0, downloaded, started).await;
+                last_reported = Instant::now();
+            }
+            if (chunk.len() as u64) < size {
+                break;
+            }
+        }
+        // Only accept an empty stream for an explicitly zero-length file.
+        anyhow::ensure!(
+            downloaded > 0 || media.size() == Some(0),
+            "empty media stream"
         );
-        report_download_progress(progress, 0, downloaded, started).await;
+        Ok(())
     }
-    Ok(())
-    }.await;
+    .await;
+    report_download_progress(progress, 0, downloaded, started).await;
     file.flush().await?;
     file.sync_data().await?;
     debug!(
@@ -433,6 +443,8 @@ pub(super) async fn download_unknown_size(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
     use crate::storage::Database;
     use crate::telegram::downloader::progress::resume_offset;
@@ -679,7 +691,7 @@ mod tests {
             attempt += 1;
             let result = match attempt {
                 1 => Ok(vec![1, 2]),
-                2 => Err(anyhow::anyhow!("transient fixture failure")),
+                2 => Err(InvocationError::Dropped("transient fixture failure")),
                 3 => Ok(vec![9; 4]),
                 _ => panic!("retry limit exceeded"),
             };
@@ -707,7 +719,9 @@ mod tests {
             futures_util::stream::iter(if attempts == 1 {
                 vec![]
             } else {
-                vec![Err(anyhow::anyhow!("failed {attempts}"))]
+                vec![Err(InvocationError::Io(std::io::Error::other(format!(
+                    "failed {attempts}"
+                ))))]
             })
         })
         .await
@@ -719,19 +733,29 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_chunk_flood_wait_uses_server_backoff_then_recovers() {
+        use grammers_client::tl::{Identifiable, functions::upload::GetFile};
+        use grammers_mtsender::RpcError;
+
         let state = state(Database::open(":memory:").await.unwrap()).await;
         let mut attempts = 0;
-        let mut start = None;
-        let bytes = fetch_chunk_with(1, 0, 1, &state, &Shutdown::new(), |_, _| {
+        let mut start: Option<Instant> = None;
+        let bytes = fetch_chunk_with(1, 18, 1, &state, &Shutdown::new(), |_, skip| {
+            assert_eq!(skip, 18);
             attempts += 1;
-            let result = if attempts == 1 {
-                start = Some(Instant::now());
-                Err(anyhow::anyhow!("FLOOD_WAIT_1"))
-            } else {
-                let elapsed = start.unwrap().elapsed();
+            if let Some(previous) = start.replace(Instant::now()) {
+                let elapsed = previous.elapsed();
                 assert!(elapsed >= Duration::from_secs(1));
                 // Ordinary retry delay is 5s; this must use the server's 1s value.
                 assert!(elapsed < Duration::from_secs(RETRY_DELAY_SECS));
+            }
+            let result = if attempts <= CHUNK_RETRY_LIMIT {
+                Err(InvocationError::Rpc(RpcError {
+                    code: 420,
+                    name: "FLOOD_PREMIUM_WAIT".into(),
+                    caused_by: Some(GetFile::CONSTRUCTOR_ID),
+                    value: Some(1),
+                }))
+            } else {
                 Ok(vec![3])
             };
             futures_util::stream::iter([result])
@@ -739,7 +763,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(bytes, vec![3]);
-        assert_eq!(attempts, 2);
+        assert_eq!(attempts, CHUNK_RETRY_LIMIT + 1);
     }
 
     #[tokio::test]
@@ -761,7 +785,11 @@ mod tests {
                     if active_fetch {
                         std::task::Poll::Pending
                     } else {
-                        std::task::Poll::Ready(Some(Err(anyhow::anyhow!("FLOOD_WAIT_60"))))
+                        let error = grammers_client::tl::types::RpcError {
+                            error_code: 420,
+                            error_message: "FLOOD_WAIT_60".into(),
+                        };
+                        std::task::Poll::Ready(Some(Err(InvocationError::Rpc(error.into()))))
                     }
                 })
             });

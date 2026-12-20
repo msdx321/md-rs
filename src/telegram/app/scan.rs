@@ -22,6 +22,7 @@ use crate::telegram::downloader::{
     message_date_value,
 };
 use crate::telegram::filter::{Parser, Value, VarLookup};
+use crate::telegram::flood::rpc_wait_secs;
 use crate::telegram::storage::ChatData;
 
 use super::shutdown::{Shutdown, sleep_cancellable, wait_paused};
@@ -610,11 +611,10 @@ enum IterErrorAction {
 }
 
 fn classify_iter_error(err: &InvocationError) -> IterErrorAction {
+    if let Some(secs) = rpc_wait_secs(err) {
+        return IterErrorAction::FloodWait(secs);
+    }
     match err {
-        InvocationError::Rpc(rpc) if rpc.code == 420 || rpc.is("FLOOD_WAIT*") => {
-            let secs = rpc.value.filter(|&v| v > 0).map(u64::from).unwrap_or(60);
-            IterErrorAction::FloodWait(secs)
-        }
         // Client, auth, and permission errors (4xx except 420) are permanent.
         InvocationError::Rpc(rpc) if (400..500).contains(&rpc.code) => IterErrorAction::Fail,
         // Session, runner shutdown, invalid DC, and auth failures will not recover via retry.

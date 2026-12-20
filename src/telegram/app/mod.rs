@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use anyhow::Context;
 use grammers_client::Client;
-use grammers_mtsender::SenderPool;
+use grammers_mtsender::{ConnectionParams, SenderPool};
 use grammers_session::storages::SqliteSession;
 use grammers_session::types::PeerRef;
 use indicatif::MultiProgress;
@@ -22,11 +22,12 @@ use tokio::sync::{Mutex, mpsc};
 use crate::runtime::download_slots::DownloadSlots;
 use crate::telegram::api::{ApiState, ChatRequest, ChatTarget, ScanReport};
 use crate::telegram::config::{ChatConfig, Config, FILE};
+use crate::telegram::flood::FileRetryPolicy;
 use crate::telegram::storage::ChatData;
 
 use auth::authorize_web;
 use scan::{DownloadRuntime, run_check_cycle};
-pub(crate) use shutdown::{Shutdown, flood_wait_secs, sleep_cancellable, wait_paused};
+pub(crate) use shutdown::{Shutdown, sleep_cancellable, wait_paused};
 use state::{log_config_summary, log_shutdown_summary, persist_state};
 
 const SESSION_FILE: &str = "sessions/tmd.session";
@@ -51,7 +52,14 @@ pub(crate) async fn run_downloader(
         runner,
         handle: pool_handle,
         ..
-    } = SenderPool::new(session.clone(), cfg.api_id);
+    } = SenderPool::with_configuration(
+        session,
+        cfg.api_id,
+        ConnectionParams {
+            retry_policy: Box::new(FileRetryPolicy),
+            ..Default::default()
+        },
+    );
     let client = Client::new(pool_handle);
     let _runner_handle = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(runner.run()));
 
@@ -448,31 +456,48 @@ async fn resolve_target(
 
 #[cfg(test)]
 mod tests {
-    use super::flood_wait_secs;
+    use grammers_client::tl;
+    use grammers_mtsender::{InvocationError, RpcError};
+
+    use crate::telegram::flood::rpc_wait_secs;
+
+    fn rpc_error(code: i32, message: &str) -> InvocationError {
+        InvocationError::Rpc(
+            tl::types::RpcError {
+                error_code: code,
+                error_message: message.into(),
+            }
+            .into(),
+        )
+    }
 
     #[test]
     fn flood_wait_parses_grammers_value_form() {
-        // The exact format grammers emitted in the wild.
-        let err = "request error: rpc error 420: FLOOD_WAIT caused by \
-                   auth.sendCode (value: 225)";
-        assert_eq!(flood_wait_secs(err), Some(225));
+        use tl::{Identifiable, functions::upload::GetFile};
+        let err = InvocationError::Rpc(RpcError {
+            code: 420,
+            name: "FLOOD_PREMIUM_WAIT".into(),
+            caused_by: Some(GetFile::CONSTRUCTOR_ID),
+            value: Some(16),
+        });
+        assert_eq!(rpc_wait_secs(&err), Some(16));
     }
 
     #[test]
     fn flood_wait_parses_raw_error_type() {
-        assert_eq!(flood_wait_secs("rpc error 420: FLOOD_WAIT_90"), Some(90));
+        assert_eq!(rpc_wait_secs(&rpc_error(420, "FLOOD_WAIT_90")), Some(90));
     }
 
     #[test]
     fn flood_wait_non_flood_error_is_none() {
         assert_eq!(
-            flood_wait_secs("rpc error 401: AUTH_KEY_UNREGISTERED"),
+            rpc_wait_secs(&rpc_error(401, "AUTH_KEY_UNREGISTERED")),
             None
         );
     }
 
     #[test]
     fn flood_wait_unreadable_defaults_to_60() {
-        assert_eq!(flood_wait_secs("FLOOD_WAIT (no number given)"), Some(60));
+        assert_eq!(rpc_wait_secs(&rpc_error(420, "FLOOD_WAIT")), Some(60));
     }
 }

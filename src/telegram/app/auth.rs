@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use grammers_client::{Client, SignInError};
 
-use super::shutdown::flood_wait_secs;
 use crate::telegram::api::ApiState;
+use crate::telegram::flood::rpc_wait_secs;
 
 pub(super) async fn authorize_web(
     client: &Client,
@@ -18,8 +18,7 @@ pub(super) async fn authorize_web(
         let token = match client.request_login_code(phone.trim(), api_hash).await {
             Ok(token) => token,
             Err(error) => {
-                let message = error.to_string();
-                if let Some(seconds) = flood_wait_secs(&message) {
+                if let Some(seconds) = rpc_wait_secs(&error) {
                     state
                         .login_status(
                             "working",
