@@ -108,14 +108,13 @@ pub(super) fn assemble_track(
         .chain((0..info.segments.len()).map(|i| dir.join(format!("{i}.ts"))))
     {
         anyhow::ensure!(running(), "merge interrupted");
-        let mut file = std::fs::File::open(&path)
+        let file = std::fs::File::open(&path)
             .with_context(|| format!("missing media segment {}", path.display()))?;
         anyhow::ensure!(
-            file.metadata()?.len() > 0,
+            copy_while(&file, &mut writer, &running)? > 0,
             "empty media segment {}",
             path.display()
         );
-        std::io::copy(&mut file, &mut writer)?;
     }
     writer.flush()?;
     drop(writer);
@@ -301,6 +300,7 @@ pub(super) fn merge_segments(
     anyhow::ensure!(running(), "merge interrupted");
     let staged = if local {
         let mut published = staging.tempfile_in(parent)?;
+        staged.as_file().rewind()?;
         copy_while(staged.as_file(), published.as_file_mut(), &running)?;
         published
     } else {
@@ -342,19 +342,23 @@ fn same_filesystem(a: &Path, b: &Path) -> bool {
     true
 }
 
-/// Copy in large chunks so a pause or cancel is observed during long copies.
+/// Callers check before opening the file. Recheck between large blocks so
+/// a pause or cancel is observed during long copies.
 /// `io::copy` still uses kernel copy offloading where available.
 fn copy_while(
-    mut source: &std::fs::File,
-    destination: &mut std::fs::File,
+    source: &std::fs::File,
+    destination: &mut impl Write,
     running: impl Fn() -> bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     use std::io::Read;
-    source.rewind()?;
+    const BLOCK: u64 = 64 * 1024 * 1024;
+    let mut total = 0;
     loop {
-        anyhow::ensure!(running(), "merge interrupted");
-        if std::io::copy(&mut source.take(64 * 1024 * 1024), destination)? == 0 {
-            return Ok(());
+        let copied = std::io::copy(&mut source.take(BLOCK), destination)?;
+        total += copied;
+        if copied < BLOCK {
+            return Ok(total);
         }
+        anyhow::ensure!(running(), "merge interrupted");
     }
 }
