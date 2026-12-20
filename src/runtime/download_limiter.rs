@@ -69,6 +69,11 @@ impl DownloadLimiter {
     /// Charge both applicable budgets atomically. No lock or future bandwidth
     /// reservation is held while waiting, so cancellation cannot block peers.
     pub async fn acquire(&self, module: DownloadModule, mut bytes: usize) {
+        // Unlimited transfers need neither a settings subscription nor the
+        // bucket lock shared by every downloader.
+        if bytes == 0 || self.limit(module).is_none() {
+            return;
+        }
         let mut settings = self.settings.clone();
         while bytes > 0 {
             let delay = {
