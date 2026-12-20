@@ -1,7 +1,9 @@
+use rustc_hash::FxHashMap as HashMap;
+
 #[derive(Debug, Clone, Default)]
 pub struct AppData {
-    pub chat: Vec<ChatData>,
-    pub downloaded_file_ids: Vec<(String, u64)>,
+    pub chat: HashMap<String, ChatData>,
+    pub downloaded_file_ids: HashMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Default)]

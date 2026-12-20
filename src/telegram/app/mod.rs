@@ -17,7 +17,6 @@ use grammers_session::storages::SqliteSession;
 use grammers_session::types::PeerRef;
 use indicatif::MultiProgress;
 use log::{debug, info, warn};
-use rustc_hash::FxHashMap as HashMap;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::runtime::download_slots::DownloadSlots;
@@ -72,18 +71,13 @@ pub(crate) async fn run_downloader(
         Err(error) => warn!("cannot load Telegram chat names: {error:#}"),
     }
 
-    let file_ids: Arc<Mutex<HashMap<String, u64>>> =
-        Arc::new(Mutex::new(data.downloaded_file_ids.into_iter().collect()));
+    let file_ids = Arc::new(Mutex::new(data.downloaded_file_ids));
 
     let _browse_session = web_state
         .enable_browsing(client.clone(), file_ids.clone())
         .await;
 
-    let mut data_chats: HashMap<String, ChatData> = data
-        .chat
-        .into_iter()
-        .map(|d| (d.chat_id.clone(), d))
-        .collect();
+    let mut data_chats = data.chat;
 
     let concurrency = cfg.max_download_task;
     let downloads = Arc::new(DownloadSlots::new());
@@ -185,7 +179,7 @@ pub(crate) async fn run_downloader(
             let result: anyhow::Result<bool> = async {
                 let completed = run_check_cycle(
                     &client,
-                    &mut cfg,
+                    &cfg,
                     &runtime,
                     &mut data_chats,
                     &work_shutdown,

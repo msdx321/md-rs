@@ -25,7 +25,7 @@ use crate::telegram::filter::{Parser, Value, VarLookup};
 use crate::telegram::storage::ChatData;
 
 use super::shutdown::{Shutdown, sleep_cancellable, wait_paused};
-use super::state::{persist_state, sync_retry_set};
+use super::state::sync_retry_set;
 
 const ITER_ERROR_RETRY_LIMIT: u32 = 3;
 const RETRY_FETCH_BATCH_SIZE: usize = 100;
@@ -77,17 +77,17 @@ struct PendingChat<'a> {
 /// are refilled; its cursor becomes durable once those downloads drain.
 pub(super) async fn run_check_cycle(
     client: &Client,
-    cfg: &mut Config,
+    cfg: &Config,
     runtime: &DownloadRuntime,
     data_chats: &mut HashMap<String, ChatData>,
     shutdown: &Shutdown,
     report: &mut ScanReport,
 ) -> anyhow::Result<bool> {
-    let chats = cfg.chat.clone();
+    let cfg = Arc::new(cfg.clone());
     let mut dialogs = DialogLookup::new(client);
     let mut pending: Option<PendingChat> = None;
     let mut completed = true;
-    for chat_cfg in &chats {
+    for chat_cfg in &cfg.chat {
         if shutdown.is_cancelled() {
             completed = false;
             break;
@@ -104,7 +104,7 @@ pub(super) async fn run_check_cycle(
 
         let scanned = process_chat(
             client,
-            cfg,
+            &cfg,
             chat_cfg,
             data_chats
                 .get(&chat_id)
@@ -182,22 +182,14 @@ async fn finish_chat(
     let chat_id = &chat_cfg.chat_id;
     let outcome = drain_chat(chat_cfg, scan, shutdown).await;
     report.chats.push(outcome.report);
-    sync_retry_set(data_chats, chat_id, &live_retry).await;
+    let data = sync_retry_set(data_chats, chat_id, &live_retry).await;
 
-    if outcome.advance_cursor
-        && let Some(data) = data_chats.get_mut(chat_id)
-    {
+    if outcome.advance_cursor {
         data.last_read_message_id = data.last_read_message_id.max(outcome.last_id);
     }
     if outcome.advance_cursor || outcome.error.is_some() {
         // The cursor and drained retry IDs must become durable together.
-        persist_state(
-            &runtime.web_state.database,
-            &runtime.file_ids,
-            data_chats,
-            runtime.web_state.history_cutoff(),
-        )
-        .await?;
+        crate::telegram::storage::save(&runtime.web_state.database, [&*data]).await?;
     }
     if let Some(err) = &outcome.error {
         error!("chat {chat_id}: {err}");
@@ -206,10 +198,7 @@ async fn finish_chat(
         debug!(
             "chat {chat_id}: scan complete - last_read advanced to {}, {} id(s) pending retry",
             outcome.last_id,
-            data_chats
-                .get(chat_id)
-                .map(|d| d.ids_to_retry.len())
-                .unwrap_or(0)
+            data.ids_to_retry.len()
         );
         Ok(true)
     } else {
@@ -239,7 +228,7 @@ struct ChatScan {
 #[allow(clippy::too_many_arguments)]
 async fn process_chat(
     client: &Client,
-    cfg: &Config,
+    cfg: &Arc<Config>,
     chat_cfg: &ChatConfig,
     last_read_message_id: i32,
     live_retry: Arc<Mutex<HashSet<i32>>>,
@@ -276,7 +265,6 @@ async fn process_chat(
 
     let mut messages = client.iter_messages(peer);
 
-    let task_cfg = Arc::new(cfg.clone());
     let mut tasks = JoinSet::new();
     let mut history_finished = false;
     let mut scan_error: Option<anyhow::Error> = None;
@@ -353,7 +341,7 @@ async fn process_chat(
 
         match enqueue_message(
             client,
-            &task_cfg,
+            cfg,
             &chat_cfg.chat_id,
             msg,
             was_retry,
@@ -429,7 +417,7 @@ async fn process_chat(
                 stats.scanned.fetch_add(1, Ordering::Relaxed);
                 match enqueue_message(
                     client,
-                    &task_cfg,
+                    cfg,
                     &chat_cfg.chat_id,
                     msg,
                     true,

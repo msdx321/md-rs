@@ -18,16 +18,14 @@ pub(super) async fn persist_state(
     cutoff: u64,
 ) -> anyhow::Result<()> {
     file_ids.lock().await.retain(|_, time| *time > cutoff);
-    let mut chats: Vec<ChatData> = data_chats.values().cloned().collect();
-    chats.sort_by(|a, b| a.chat_id.cmp(&b.chat_id));
-    crate::telegram::storage::save(database, &chats).await
+    crate::telegram::storage::save(database, data_chats.values()).await
 }
 
-pub(super) async fn sync_retry_set(
-    data_chats: &mut HashMap<String, ChatData>,
+pub(super) async fn sync_retry_set<'a>(
+    data_chats: &'a mut HashMap<String, ChatData>,
     chat_id: &str,
     live_retry: &Arc<Mutex<HashSet<i32>>>,
-) {
+) -> &'a mut ChatData {
     let mut retry: Vec<i32> = live_retry.lock().await.iter().copied().collect();
     retry.sort_unstable();
     let chat = data_chats
@@ -37,6 +35,7 @@ pub(super) async fn sync_retry_set(
             ..ChatData::default()
         });
     chat.ids_to_retry = retry;
+    chat
 }
 
 /// Log a one-time summary of the loaded configuration at startup.

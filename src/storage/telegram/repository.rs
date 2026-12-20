@@ -9,7 +9,7 @@ pub async fn load(db: &Database) -> anyhow::Result<AppData> {
         .await?;
     while let Some(row) = rows.next().await? {
         data.downloaded_file_ids
-            .push((row.get(0)?, u64::try_from(row.get::<i64>(1)?)?));
+            .insert(row.get(0)?, u64::try_from(row.get::<i64>(1)?)?);
     }
     let mut rows = conn
         .query(
@@ -18,29 +18,33 @@ pub async fn load(db: &Database) -> anyhow::Result<AppData> {
         )
         .await?;
     while let Some(row) = rows.next().await? {
-        let mut chat = ChatData {
+        let chat = ChatData {
             chat_id: row.get(0)?,
             last_read_message_id: row.get(1)?,
             ids_to_retry: Vec::new(),
         };
-        let mut retries = conn
-            .query(
-                "SELECT message_id FROM telegram_retries WHERE chat_id=?",
-                [chat.chat_id.clone()],
-            )
-            .await?;
-        while let Some(row) = retries.next().await? {
-            chat.ids_to_retry.push(row.get(0)?);
+        data.chat.insert(chat.chat_id.clone(), chat);
+    }
+    let mut retries = conn
+        .query("SELECT chat_id,message_id FROM telegram_retries", ())
+        .await?;
+    while let Some(row) = retries.next().await? {
+        if let Some(chat) = data.chat.get_mut(row.get_str(0)?) {
+            chat.ids_to_retry.push(row.get(1)?);
         }
-        data.chat.push(chat);
     }
     Ok(data)
 }
 
-/// Commit scan cursors and retry sets; file IDs are recorded as they complete.
-pub async fn save(db: &Database, chats: &[ChatData]) -> anyhow::Result<()> {
+/// Replace each supplied chat's cursor and retry set together, leaving other chats intact.
+pub async fn save<'a>(
+    db: &Database,
+    chats: impl IntoIterator<Item = &'a ChatData>,
+) -> anyhow::Result<()> {
     let tx = db.transaction().await?;
-    tx.execute("DELETE FROM telegram_retries", ()).await?;
+    let clear_retries = tx
+        .prepare("DELETE FROM telegram_retries WHERE chat_id=?")
+        .await?;
     let upsert_chat = tx.prepare("INSERT INTO telegram_chats(chat_id,last_read_message_id) VALUES (?,?) ON CONFLICT(chat_id) DO UPDATE SET last_read_message_id=excluded.last_read_message_id").await?;
     let insert_retry = tx
         .prepare("INSERT INTO telegram_retries(chat_id,message_id) VALUES (?,?)")
@@ -51,6 +55,8 @@ pub async fn save(db: &Database, chats: &[ChatData]) -> anyhow::Result<()> {
         upsert_chat
             .execute((chat.chat_id.as_str(), chat.last_read_message_id))
             .await?;
+        clear_retries.reset();
+        clear_retries.execute([chat.chat_id.as_str()]).await?;
         for id in &chat.ids_to_retry {
             insert_retry.reset();
             insert_retry.execute((chat.chat_id.as_str(), *id)).await?;
