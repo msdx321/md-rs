@@ -374,7 +374,7 @@ async fn process_chat(
                 break;
             }
             let fetched =
-                match fetch_retry_batch(client, peer, batch, &chat_cfg.chat_id, shutdown).await {
+                match fetch_messages(client, peer, batch, &chat_cfg.chat_id, shutdown).await {
                     Ok(Some(fetched)) => fetched,
                     Ok(None) => {
                         retries_finished = false;
@@ -560,7 +560,21 @@ async fn enqueue_message(
     Ok(true)
 }
 
-async fn fetch_retry_batch(
+pub(in crate::telegram) async fn fetch_message(
+    client: &Client,
+    peer: PeerRef,
+    message_id: i32,
+    shutdown: &Shutdown,
+) -> anyhow::Result<grammers_client::message::Message> {
+    fetch_messages(client, peer, &[message_id], &peer.id.to_string(), shutdown)
+        .await?
+        .context("download interrupted")?
+        .pop()
+        .flatten()
+        .with_context(|| format!("message {message_id} was not found"))
+}
+
+async fn fetch_messages(
     client: &Client,
     peer: PeerRef,
     batch: &[i32],
@@ -580,7 +594,9 @@ async fn fetch_retry_batch(
             Ok(messages) => return Ok(Some(messages)),
             Err(e) => match classify_iter_error(&e) {
                 IterErrorAction::FloodWait(secs) => {
-                    warn!("chat {chat_id}: FLOOD_WAIT fetching retries - sleeping {secs}s ({e:#})");
+                    warn!(
+                        "chat {chat_id}: FLOOD_WAIT fetching messages - sleeping {secs}s ({e:#})"
+                    );
                     if sleep_cancellable(shutdown, Duration::from_secs(secs)).await {
                         return Ok(None);
                     }
@@ -593,7 +609,7 @@ async fn fetch_retry_batch(
                     }
                     let secs = u64::from(errors);
                     warn!(
-                        "chat {chat_id}: retry fetch error ({errors}/{ITER_ERROR_RETRY_LIMIT}) - sleeping {secs}s: {e:#}"
+                        "chat {chat_id}: message fetch error ({errors}/{ITER_ERROR_RETRY_LIMIT}) - sleeping {secs}s: {e:#}"
                     );
                     if sleep_cancellable(shutdown, Duration::from_secs(secs)).await {
                         return Ok(None);
@@ -722,13 +738,7 @@ pub(super) async fn run_message_download(
         anyhow::bail!("download interrupted");
     }
 
-    let message = client
-        .get_messages_by_id(peer, &[message_id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .with_context(|| format!("message {message_id} was not found"))?;
+    let message = fetch_message(client, peer, message_id, shutdown).await?;
     let media = message
         .media()
         .with_context(|| format!("message {message_id} has no media"))?;

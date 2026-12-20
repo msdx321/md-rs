@@ -27,6 +27,14 @@ const RETRY_DELAY_SECS: u64 = 5;
 const CHUNK_RETRY_LIMIT: u32 = 3;
 const PROGRESS_FLUSH_BYTES: u64 = 16 * 1024 * 1024;
 
+pub(super) fn is_file_reference_error(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<InvocationError>(),
+        Some(InvocationError::Rpc(rpc)) if rpc.code == 400
+            && matches!(rpc.name.as_str(), "FILE_REFERENCE_EXPIRED" | "FILE_REFERENCE_INVALID")
+    )
+}
+
 async fn send_chunk(
     tx: &mpsc::Sender<Vec<u8>>,
     chunk: Vec<u8>,
@@ -114,7 +122,7 @@ pub(super) async fn download_concurrent(
 
     let next = write_ordered_chunks(path, range, receivers, progress, shutdown).await?;
 
-    // Surface the first worker error (a chunk that exhausted its retries).
+    // Surface the first worker error after the writer has saved the contiguous prefix.
     let mut worker_err: Option<anyhow::Error> = None;
     let mut cancelled = shutdown.is_cancelled();
     while let Some(result) = tasks.join_next().await {
@@ -339,6 +347,10 @@ async fn fetch_chunk_with<S: Stream<Item = Result<Vec<u8>, InvocationError>>>(
                 Err(error) => error,
             },
         };
+        // All workers share the stale reference. Let the transfer refresh it once.
+        if is_file_reference_error(&error) {
+            return Err(error.context(format!("chunk {idx}")));
+        }
         if attempt == CHUNK_RETRY_LIMIT {
             anyhow::bail!("chunk {idx}: {error}");
         }
