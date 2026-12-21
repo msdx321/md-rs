@@ -894,7 +894,16 @@ async fn build_cookie_plumbing(
         crate::jav::storage::cookie::load(database, &cfg.site_base, &cfg.cookie, &cfg.user_agent)
             .await?
     {
-        store.restore(cookie.value, cookie.user_agent);
+        let automatic_user_agent = cfg.user_agent.trim().is_empty();
+        if !automatic_user_agent
+            || crate::jav::source::cf::user_agent_compatible_with_host(&cookie.user_agent)
+        {
+            store.restore(cookie.value, cookie.user_agent, automatic_user_agent);
+        } else {
+            log::info!(
+                "ignoring persisted JAV clearance cookie minted for an incompatible browser platform"
+            );
+        }
     }
     Ok((Arc::new(store), browser))
 }
@@ -907,14 +916,14 @@ fn persistent_minter(browser: &Arc<BrowserMinter>, cfg: &Config, database: &Data
     let site = cfg.site_base.clone();
     let configured_cookie = cfg.cookie.clone();
     let configured_user_agent = cfg.user_agent.clone();
-    Arc::new(move |ua| {
+    Arc::new(move || {
         let mint = mint.clone();
         let database = database.clone();
         let site = site.clone();
         let configured_cookie = configured_cookie.clone();
         let configured_user_agent = configured_user_agent.clone();
         Box::pin(async move {
-            let minted = mint(ua).await?;
+            let minted = mint().await?;
             if !minted.cookie.trim().is_empty() {
                 let cookie = crate::jav::storage::cookie::Cookie {
                     value: minted.cookie.clone(),
@@ -942,20 +951,10 @@ fn build_browser(cfg: &Config) -> Option<Arc<BrowserMinter>> {
         return None;
     }
 
-    // The browser must never present Chrome's default headless agent string:
-    // Cloudflare rejects `HeadlessChrome` outright even though the rest of the
-    // fingerprint is genuine. So an unset user agent does *not* mean "let
-    // Chromium decide" — it means "use the coherent browser default", and only
-    // an explicit value overrides it.
-    let browser_user_agent = if cfg.user_agent.trim().is_empty() {
-        crate::jav::source::cf::DEFAULT_USER_AGENT.to_string()
-    } else {
-        cfg.user_agent.clone()
-    };
     let mut opts = BrowserOptions::new(
         cfg.browser_profile_dir.clone(),
         cfg.for_link(&cfg.listing_links()[0]).popular_url(1),
-        browser_user_agent,
+        cfg.user_agent.clone(),
     );
     // `CHROME_PATH` lets the container image point at its own Chromium without
     // the user having to edit anything.

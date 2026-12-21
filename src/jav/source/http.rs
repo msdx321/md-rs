@@ -15,27 +15,37 @@ use std::time::Duration;
 
 use anyhow::Context;
 use futures_util::StreamExt;
-use wreq_util::Profile;
+use wreq_util::{Emulation, Platform, Profile};
 
-use crate::jav::source::cf::{CookieStore, is_cloudflare_challenge};
+use crate::jav::source::cf::{CookieCredentials, CookieStore, is_cloudflare_challenge};
 use crate::jav::source::stream::m3u8::byte_range_end;
 
-/// Chrome emulation profile used for every request.
+/// Chrome emulation profile supplying the TLS/HTTP2 base for every request.
 ///
-/// This must track the Chromium the browser side actually runs: Cloudflare
-/// binds `cf_clearance` to the fingerprint that earned it, so a stale profile
-/// is indistinguishable from a bot. Kept in one place so both the client and
-/// the browser launcher agree.
+/// Chrome 132-149 share the same wire profile. The minting browser supplies
+/// the real User-Agent and Client Hints after clearing the challenge.
 pub const EMULATION: Profile = Profile::Chrome149;
 
-/// A browser-like `Accept` header for navigation requests.
-const ACCEPT_HTML: &str =
-    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
+#[cfg(target_os = "linux")]
+pub const EMULATION_PLATFORM: Platform = Platform::Linux;
+#[cfg(target_os = "macos")]
+pub const EMULATION_PLATFORM: Platform = Platform::MacOS;
+#[cfg(target_os = "windows")]
+pub const EMULATION_PLATFORM: Platform = Platform::Windows;
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub const EMULATION_PLATFORM: Platform = Platform::Linux;
+
+fn emulation() -> Emulation {
+    Emulation::builder()
+        .profile(EMULATION)
+        .platform(EMULATION_PLATFORM)
+        .build()
+}
 
 /// Build the shared client. Chrome emulation is mandatory, not cosmetic.
 pub fn build_client() -> anyhow::Result<wreq::Client> {
     wreq::Client::builder()
-        .emulation(EMULATION)
+        .emulation(emulation())
         .redirect(wreq::redirect::Policy::limited(10))
         .connect_timeout(std::time::Duration::from_secs(60))
         .build()
@@ -69,24 +79,38 @@ pub fn referer_for(url: &str) -> Option<String> {
     Some(format!("{}/", parsed.origin().ascii_serialization()))
 }
 
+fn same_origin(a: &str, b: &str) -> bool {
+    let (Ok(a), Ok(b)) = (url::Url::parse(a), url::Url::parse(b)) else {
+        return false;
+    };
+    a.origin() == b.origin()
+}
+
 /// Attach the CF cookie only when `target` lives on the same site as the page
 /// that issued it — leaking the cookie to a CDN host is both useless and rude.
 pub fn apply_cf_headers_scoped(
     req: wreq::RequestBuilder,
     target: &str,
     origin: &str,
-    cookie: &str,
-    user_agent: &str,
+    credentials: &CookieCredentials,
 ) -> wreq::RequestBuilder {
     let mut req = req;
-    let ua = user_agent.trim();
+    let ua = credentials.user_agent.trim();
     if !ua.is_empty() {
         req = req.header("user-agent", ua);
+    }
+    let sec_ch_ua = credentials.sec_ch_ua.trim();
+    if !sec_ch_ua.is_empty() {
+        req = req.header("sec-ch-ua", sec_ch_ua);
+    }
+    let sec_ch_ua_platform = credentials.sec_ch_ua_platform.trim();
+    if !sec_ch_ua_platform.is_empty() {
+        req = req.header("sec-ch-ua-platform", sec_ch_ua_platform);
     }
     if !same_site(target, origin) {
         return req;
     }
-    let cf = normalize_cf_clearance(cookie);
+    let cf = normalize_cf_clearance(&credentials.cookie);
     if cf.is_empty() {
         return req;
     }
@@ -199,17 +223,25 @@ impl Fetcher {
         &self,
         url: &str,
         referer: Option<&str>,
-        credentials: &(String, String),
+        credentials: &CookieCredentials,
     ) -> wreq::RequestBuilder {
         let mut req = self
             .client
             .get(url)
-            .header("accept", ACCEPT_HTML)
             .timeout(std::time::Duration::from_secs(60));
         if let Some(referer) = referer {
-            req = req.header("referer", referer);
+            let site = if same_origin(url, referer) {
+                "same-origin"
+            } else {
+                "cross-site"
+            };
+            req = req
+                .header("referer", referer)
+                .header("sec-fetch-site", site);
+        } else {
+            req = req.header("sec-fetch-site", "none");
         }
-        apply_cf_headers_scoped(req, url, &self.site_base, &credentials.0, &credentials.1)
+        apply_cf_headers_scoped(req, url, &self.site_base, credentials)
     }
 
     /// GET media, using the page origin as referer and scoping credentials
@@ -224,11 +256,21 @@ impl Fetcher {
             .client
             .get(url)
             .cookie_provider(self.media_cookies.clone());
-        if let Some(referer) = referer_for(origin) {
+        let referer = referer_for(origin);
+        let site = match referer.as_deref() {
+            Some(referer) if same_origin(url, referer) => "same-origin",
+            Some(_) => "cross-site",
+            None => "none",
+        };
+        if let Some(referer) = referer {
             req = req.header("referer", referer);
         }
-        let (cookie, user_agent) = self.cookies.credentials();
-        req = apply_cf_headers_scoped(req, url, &self.site_base, &cookie, &user_agent);
+        req = req
+            .header("sec-fetch-site", site)
+            .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-dest", "empty");
+        let credentials = self.cookies.credentials();
+        req = apply_cf_headers_scoped(req, url, &self.site_base, &credentials);
         if let Some((start, len)) = range {
             let end = byte_range_end(start, len).map_err(anyhow::Error::msg)? - 1;
             req = req.header("range", format!("bytes={start}-{end}"));
@@ -385,8 +427,24 @@ impl Fetcher {
                 {
                     return Err(e.context(format!("automatic cookie refresh failed: {mint_err}")));
                 }
-                self.text_once(url, referer, &self.cookies.credentials())
-                    .await
+                let fresh_credentials = self.cookies.credentials();
+                match self.text_once(url, referer, &fresh_credentials).await {
+                    Ok(body) => Ok(body),
+                    Err(retry_err) => {
+                        if let Some(retry_signal) = ChallengeSignal::from_error(&retry_err) {
+                            let rejection = format!(
+                                "freshly minted cf_clearance cookie was rejected immediately ({})",
+                                retry_signal.detail()
+                            );
+                            self.cookies
+                                .mark_rejected(&fresh_credentials, rejection.clone())
+                                .await;
+                            Err(retry_err.context(rejection))
+                        } else {
+                            Err(retry_err)
+                        }
+                    }
+                }
             }
             ok => ok,
         }
@@ -398,7 +456,7 @@ impl Fetcher {
         &self,
         url: &str,
         referer: Option<&str>,
-        credentials: &(String, String),
+        credentials: &CookieCredentials,
     ) -> anyhow::Result<String> {
         let resp = self
             .request(url, referer, credentials)
@@ -407,13 +465,26 @@ impl Fetcher {
             .map_err(wreq::Error::without_uri)?;
         let url = log_url(url);
         let status = resp.status();
+        let cf_ray = resp
+            .headers()
+            .get("cf-ray")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let mitigated = resp
+            .headers()
+            .get("cf-mitigated")
+            .is_some_and(|value| value == "challenge");
         let body = resp.text().await.map_err(wreq::Error::without_uri)?;
 
-        if is_cloudflare_challenge(&body) {
-            return Err(anyhow::Error::new(ChallengeSignal::body(url)));
+        if mitigated || is_cloudflare_challenge(&body) {
+            return Err(anyhow::Error::new(ChallengeSignal::body(
+                url, status, cf_ray,
+            )));
         }
         if status == wreq::StatusCode::FORBIDDEN {
-            return Err(anyhow::Error::new(ChallengeSignal::status(url)));
+            return Err(anyhow::Error::new(ChallengeSignal::status(
+                url, status, cf_ray,
+            )));
         }
         if !status.is_success() {
             anyhow::bail!("HTTP {status} for {url}");
@@ -469,31 +540,48 @@ pub fn validate_media_body(url: &str, data: &[u8]) -> anyhow::Result<()> {
 #[derive(Debug)]
 struct ChallengeSignal {
     reason: String,
+    status: wreq::StatusCode,
+    cf_ray: Option<String>,
 }
 
 impl ChallengeSignal {
-    fn body(url: &str) -> Self {
+    fn body(url: &str, status: wreq::StatusCode, cf_ray: Option<String>) -> Self {
         Self {
             reason: format!("challenge page for {url}"),
+            status,
+            cf_ray,
         }
     }
 
-    fn status(url: &str) -> Self {
+    fn status(url: &str, status: wreq::StatusCode, cf_ray: Option<String>) -> Self {
         Self {
-            reason: format!("HTTP 403 for {url}"),
+            reason: format!("forbidden response for {url}"),
+            status,
+            cf_ray,
         }
+    }
+
+    fn detail(&self) -> String {
+        let ray = self
+            .cf_ray
+            .as_deref()
+            .map(|ray| format!(", cf-ray: {ray}"))
+            .unwrap_or_default();
+        format!("HTTP {}{ray}", self.status.as_u16())
     }
 
     fn from_error(err: &anyhow::Error) -> Option<Self> {
         err.downcast_ref::<ChallengeSignal>().map(|s| Self {
             reason: s.reason.clone(),
+            status: s.status,
+            cf_ray: s.cf_ray.clone(),
         })
     }
 }
 
 impl std::fmt::Display for ChallengeSignal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Cloudflare {}", self.reason)
+        write!(f, "Cloudflare {} ({})", self.reason, self.detail())
     }
 }
 
@@ -600,15 +688,24 @@ mod tests {
     #[test]
     fn detects_challenge_page() {
         assert!(is_cloudflare_challenge("<title>Just a moment...</title>"));
+        assert!(is_cloudflare_challenge(
+            "<title>Attention Required! | Cloudflare</title>"
+        ));
         assert!(!is_cloudflare_challenge("<title>Popular</title>"));
     }
 
     #[test]
     fn challenge_signal_survives_the_error_chain() {
-        let sig = ChallengeSignal::status("https://supjav.com/popular");
+        let sig = ChallengeSignal::status(
+            "https://supjav.com/popular",
+            wreq::StatusCode::FORBIDDEN,
+            Some("ray-id".into()),
+        );
         let err = anyhow::Error::new(sig).context("wrapped");
         let found = ChallengeSignal::from_error(&err).expect("signal should be found");
-        assert!(found.reason.contains("403"));
+        let detail = found.detail();
+        assert!(detail.contains("403"));
+        assert!(detail.contains("cf-ray: ray-id"));
     }
 
     #[test]
@@ -617,34 +714,64 @@ mod tests {
         assert!(ChallengeSignal::from_error(&err).is_none());
     }
 
-    /// The fallback user agent and the TLS profile must name the same browser.
-    /// A UA that disagrees with the handshake is exactly the tell this whole
-    /// design exists to remove, so guard it here.
     #[test]
-    fn default_user_agent_agrees_with_the_tls_profile() {
-        let ua = crate::jav::source::cf::DEFAULT_USER_AGENT;
+    fn wreq_emulation_matches_profile_and_host_platform() {
+        use wreq::IntoEmulation;
+
+        let emulation = emulation().into_emulation();
+        let user_agent = emulation
+            .headers
+            .get("user-agent")
+            .and_then(|value| value.to_str().ok())
+            .expect("emulation user agent");
         let major = match EMULATION {
             Profile::Chrome149 => 149,
-            other => panic!("update DEFAULT_USER_AGENT for the new profile {other:?}"),
+            other => panic!("update this assertion for the new profile {other:?}"),
         };
-        assert!(
-            ua.contains(&format!("Chrome/{major}.")),
-            "DEFAULT_USER_AGENT {ua:?} does not match the {EMULATION:?} profile (Chrome {major})"
+        assert!(user_agent.contains(&format!("Chrome/{major}.")));
+        let platform = match EMULATION_PLATFORM {
+            Platform::Linux => "\"Linux\"",
+            Platform::MacOS => "\"macOS\"",
+            Platform::Windows => "\"Windows\"",
+            other => panic!("unexpected platform {other:?}"),
+        };
+        assert_eq!(
+            emulation
+                .headers
+                .get("sec-ch-ua-platform")
+                .and_then(|value| value.to_str().ok()),
+            Some(platform)
+        );
+        assert_eq!(
+            crate::jav::source::cf::sec_ch_ua_for_major(149),
+            emulation
+                .headers
+                .get("sec-ch-ua")
+                .and_then(|value| value.to_str().ok())
+                .expect("emulation sec-ch-ua")
         );
         assert!(
-            !ua.contains("Firefox"),
-            "a Firefox UA over a Chrome TLS handshake is a bot tell"
+            emulation
+                .headers
+                .get("accept-encoding")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.contains("zstd"))
         );
     }
 
     #[test]
     fn challenge_cookie_is_only_sent_to_the_issuing_site() {
+        let credentials = CookieCredentials {
+            cookie: "cookie-value".into(),
+            user_agent: "ua".into(),
+            sec_ch_ua: String::new(),
+            sec_ch_ua_platform: String::new(),
+        };
         let scoped = apply_cf_headers_scoped(
             wreq::Client::new().get("https://cdn.example/x"),
             "https://cdn.example/x",
             "https://supjav.com/p",
-            "cookie-value",
-            "ua",
+            &credentials,
         )
         .build()
         .expect("request builds");

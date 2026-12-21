@@ -15,12 +15,12 @@
 //! Two details are load-bearing and easy to get wrong:
 //!
 //! * The browser stays **headless** (the only option inside a container), but
-//!   it must *not* send Chrome's default headless agent string — that contains
-//!   `HeadlessChrome`, which Cloudflare rejects outright even though the rest
-//!   of the fingerprint is genuine. We override it with the same normal Chrome
-//!   user agent the HTTP client sends, so the cookie Cloudflare issues is bound
-//!   to the string we use later. Challenge completion still depends on the
-//!   site, browser version, and network; failures are reported to the caller.
+//!   it must not advertise `HeadlessChrome` to Cloudflare. When no user-agent
+//!   override is configured, we read the real version, platform and Client
+//!   Hints from `about:blank`, normalize only the `HeadlessChrome` product
+//!   tokens, apply that identity through CDP, and return the same headers for
+//!   `wreq` to reuse. Challenge completion still depends on the site, browser
+//!   version, and network; failures are reported to the caller.
 //! * `headless_chrome` is synchronous, so every call runs on a blocking thread
 //!   instead of stalling the async runtime.
 
@@ -33,9 +33,13 @@ use std::time::{Duration, Instant};
 
 use headless_chrome::browser::transport::{SessionId, Transport};
 use headless_chrome::browser::{DEFAULT_ARGS, default_executable};
-use headless_chrome::protocol::cdp::{Emulation, Memory, Network, Page, Target};
+use headless_chrome::protocol::cdp::{Browser, Emulation, Memory, Network, Page, Runtime, Target};
 
-use crate::jav::source::cf::MintedCookie;
+use crate::jav::source::cf::{
+    MintedCookie, chrome_brand_versions, host_platform_name, sec_ch_ua_header,
+    sec_ch_ua_platform_header,
+};
+use crate::jav::source::http::EMULATION_PLATFORM;
 
 /// Tunables for the minting browser.
 #[derive(Debug, Clone)]
@@ -48,7 +52,7 @@ pub struct BrowserOptions {
     pub target_url: String,
     /// How long to wait for the interstitial to clear.
     pub nav_timeout: Duration,
-    /// User agent for both the browser and the HTTP client.
+    /// Explicit user-agent override. Empty discovers the real browser identity.
     pub user_agent: String,
 }
 
@@ -93,9 +97,9 @@ impl BrowserMinter {
     /// A [`crate::jav::source::cf::MintFn`] bound to this minter.
     pub fn mint_fn(self: &Arc<Self>) -> crate::jav::source::cf::MintFn {
         let this = Arc::clone(self);
-        Arc::new(move |ua: String| {
+        Arc::new(move || {
             let this = Arc::clone(&this);
-            Box::pin(async move { this.mint(ua).await })
+            Box::pin(async move { this.mint().await })
         })
     }
 
@@ -118,12 +122,7 @@ impl BrowserMinter {
         .await;
     }
 
-    async fn mint(&self, ua_hint: String) -> Result<MintedCookie, String> {
-        let user_agent = if ua_hint.trim().is_empty() {
-            self.opts.user_agent.clone()
-        } else {
-            ua_hint
-        };
+    async fn mint(&self) -> Result<MintedCookie, String> {
         let opts = self.opts.clone();
         let slot = Arc::clone(&self.slot);
         let running = Arc::clone(&self.running);
@@ -131,7 +130,7 @@ impl BrowserMinter {
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = CancelMint(Arc::clone(&cancelled));
         tokio::task::spawn_blocking(move || {
-            mint_blocking(slot, opts, user_agent, &running, &cancelled, &stopped)
+            mint_blocking(slot, opts, &running, &cancelled, &stopped)
         })
         .await
         .map_err(|e| format!("the browser task failed: {e}"))?
@@ -150,7 +149,6 @@ impl Drop for CancelMint {
 fn mint_blocking(
     slot: Arc<Mutex<Option<Process>>>,
     opts: BrowserOptions,
-    user_agent: String,
     running: &AtomicBool,
     cancelled: &AtomicBool,
     stopped: &AtomicBool,
@@ -173,13 +171,13 @@ fn mint_blocking(
         None => {
             guard.take();
             running.store(false, Ordering::Release);
-            *guard = Some(launch(&opts, &user_agent)?);
+            *guard = Some(launch(&opts)?);
             running.store(true, Ordering::Release);
             connect(guard.as_ref().expect("just launched"))?
         }
     };
     let started = Instant::now();
-    let minted = mint_with_browser(&connection.0, &opts, &user_agent, cancelled, stopped)?;
+    let minted = mint_with_browser(&connection.0, &opts, cancelled, stopped)?;
     log::info!(
         "cf_clearance minted in {:.1}s via {}",
         started.elapsed().as_secs_f64(),
@@ -260,7 +258,7 @@ fn connect(process: &Process) -> Result<MintConnection, String> {
     .map_err(|e| format!("cannot connect to Chromium: {e}"))
 }
 
-fn launch(opts: &BrowserOptions, user_agent: &str) -> Result<Process, String> {
+fn launch(opts: &BrowserOptions) -> Result<Process, String> {
     std::fs::create_dir_all(&opts.user_data_dir).map_err(|e| {
         format!(
             "cannot create browser profile {}: {e}",
@@ -291,10 +289,11 @@ fn launch(opts: &BrowserOptions, user_agent: &str) -> Result<Process, String> {
         "--no-crashpad".into(),
         format!("--crash-dumps-dir={}", crash_dir(opts)).into(),
     ];
-    // The whole point: keep the genuine Chrome fingerprint but drop the
-    // `HeadlessChrome` token that gives the headless build away.
-    if !user_agent.trim().is_empty() {
-        args.push(format!("--user-agent={}", user_agent.trim()).into());
+    // An explicit override is applied from process start. Without one the
+    // native identity is inspected on about:blank and normalized through CDP
+    // before the challenge page is opened.
+    if !opts.user_agent.trim().is_empty() {
+        args.push(format!("--user-agent={}", opts.user_agent.trim()).into());
     }
 
     let executable = if opts.executable.as_os_str().is_empty() {
@@ -325,12 +324,15 @@ fn launch(opts: &BrowserOptions, user_agent: &str) -> Result<Process, String> {
         .collect::<Vec<_>>()
         .join(",");
     args.push(format!("--disable-features={disabled_features}").into());
-    // Keep the library's automation setup, but restore Chrome's idle throttling.
+    // Keep the library defaults, restore Chrome's idle throttling, and drop
+    // --enable-automation because this process is driven directly over CDP.
     let defaults = DEFAULT_ARGS.iter().filter(|arg| {
         !arg.starts_with("--disable-features=")
+            && !arg.starts_with("--enable-features=")
             && !matches!(
                 **arg,
-                "--disable-dev-shm-usage"
+                "--enable-automation"
+                    | "--disable-dev-shm-usage"
                     | "--disable-background-timer-throttling"
                     | "--disable-backgrounding-occluded-windows"
                     | "--disable-renderer-backgrounding"
@@ -389,7 +391,6 @@ fn launch(opts: &BrowserOptions, user_agent: &str) -> Result<Process, String> {
 fn mint_with_browser(
     transport: &Transport,
     opts: &BrowserOptions,
-    user_agent: &str,
     cancelled: &AtomicBool,
     stopped: &AtomicBool,
 ) -> Result<MintedCookie, String> {
@@ -402,7 +403,7 @@ fn mint_with_browser(
         })
         .map_err(|e| format!("cannot create a mint context: {e}"))?
         .browser_context_id;
-    let result = mint_in_context(transport, &context, opts, user_agent, cancelled, stopped);
+    let result = mint_in_context(transport, &context, opts, cancelled, stopped);
     if let Err(error) = transport.call_method_on_browser(Target::DisposeBrowserContext {
         browser_context_id: context,
     }) {
@@ -425,7 +426,6 @@ fn mint_in_context(
     transport: &Transport,
     context: &str,
     opts: &BrowserOptions,
-    user_agent: &str,
     cancelled: &AtomicBool,
     stopped: &AtomicBool,
 ) -> Result<MintedCookie, String> {
@@ -455,14 +455,57 @@ fn mint_in_context(
             .map_err(|e| format!("cannot attach to the mint tab: {e}"))?
             .session_id,
     );
+    let custom_user_agent =
+        (!opts.user_agent.trim().is_empty()).then(|| opts.user_agent.trim().to_string());
+    let (
+        effective_user_agent,
+        navigator_platform,
+        user_agent_metadata,
+        sec_ch_ua,
+        sec_ch_ua_platform,
+    ) = if let Some(user_agent) = custom_user_agent {
+        (user_agent, None, None, String::new(), String::new())
+    } else {
+        let version = transport
+            .call_method_on_browser(Browser::GetVersion(None))
+            .map_err(|e| format!("cannot read browser version: {e}"))?;
+        let user_agent = version.user_agent.replace("HeadlessChrome", "Chrome");
+        if user_agent.trim().is_empty() {
+            return Err("browser returned an empty user agent".into());
+        }
+        let (major, full_version) = parse_browser_version(&version.product)?;
+        let brands = chrome_brand_versions(major, None);
+        let sec_ch_ua = sec_ch_ua_header(&brands);
+        let full_version_list = chrome_brand_versions(major, Some(&full_version));
+        let metadata = Emulation::UserAgentMetadata {
+            brands: Some(cdp_brands(brands)),
+            full_version_list: Some(cdp_brands(full_version_list)),
+            full_version: Some(full_version),
+            platform: host_platform_name().into(),
+            platform_version: String::new(),
+            architecture: host_architecture().into(),
+            model: String::new(),
+            mobile: false,
+            bitness: Some(host_bitness().into()),
+            wow_64: None,
+            form_factors: None,
+        };
+        (
+            user_agent,
+            Some(read_navigator_platform(transport, &session)),
+            Some(metadata),
+            sec_ch_ua,
+            sec_ch_ua_platform_header().to_string(),
+        )
+    };
     transport
         .call_method_on_target(
             session.clone(),
             Emulation::SetUserAgentOverride {
-                user_agent: user_agent.into(),
-                accept_language: None,
-                platform: None,
-                user_agent_metadata: None,
+                user_agent: effective_user_agent.clone(),
+                accept_language: Some("en-US,en;q=0.9".into()),
+                platform: navigator_platform,
+                user_agent_metadata,
             },
         )
         .map_err(|e| format!("cannot set browser user agent: {e}"))?;
@@ -500,10 +543,13 @@ fn mint_in_context(
         if let Some(cookie) = cookies
             .into_iter()
             .find(|cookie| cookie.name == "cf_clearance" && !cookie.value.trim().is_empty())
+            && page_cleared(transport, &session)
         {
             return Ok(MintedCookie {
                 cookie: cookie.value,
-                user_agent: user_agent.into(),
+                user_agent: effective_user_agent,
+                sec_ch_ua,
+                sec_ch_ua_platform,
             });
         }
         if Instant::now() >= deadline {
@@ -520,6 +566,128 @@ fn mint_in_context(
         }
         std::thread::sleep(Duration::from_millis(400));
     }
+}
+
+const CLEARANCE_CHECK_JS: &str = r##"(() => {
+    if (document.readyState === "loading") return false;
+    if (typeof window._cf_chl_opt !== "undefined") return false;
+    const title = (document.title || "").trim().toLowerCase();
+    if (title.startsWith("just a moment") || title.startsWith("attention required")) return false;
+    if (document.querySelector(
+        "#challenge-stage, #challenge-running, #challenge-form, #cf-wrapper, #cf-error-details"
+    )) return false;
+    return !Array.from(document.scripts || []).some((script) => {
+        const src = (script.src || "").toLowerCase();
+        return (src.includes("/cdn-cgi/challenge-platform/h/") && src.includes("orchestrate/"))
+            || src.includes("orchestrate/chl_page")
+            || src.includes("orchestrate/managed");
+    });
+})()"##;
+
+fn parse_browser_version(product: &str) -> Result<(u32, String), String> {
+    let full_version = product
+        .rsplit_once('/')
+        .map(|(_, version)| version)
+        .unwrap_or(product)
+        .trim();
+    let major = full_version
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u32>().ok())
+        .ok_or_else(|| format!("browser returned an invalid version: {product:?}"))?;
+    Ok((major, full_version.to_string()))
+}
+
+fn read_navigator_platform(transport: &Transport, session: &SessionId) -> String {
+    if let Ok(serde_json::Value::String(platform)) =
+        evaluate_js(transport, session, "navigator.platform || ''", false)
+    {
+        let platform = platform.trim();
+        if !platform.is_empty() {
+            return platform.to_string();
+        }
+    }
+    fallback_navigator_platform().to_string()
+}
+
+fn fallback_navigator_platform() -> &'static str {
+    match EMULATION_PLATFORM {
+        wreq_util::Platform::Linux if cfg!(any(target_arch = "aarch64", target_arch = "arm")) => {
+            "Linux aarch64"
+        }
+        wreq_util::Platform::Linux => "Linux x86_64",
+        wreq_util::Platform::MacOS => "MacIntel",
+        wreq_util::Platform::Windows => "Win32",
+        _ => "Linux x86_64",
+    }
+}
+
+fn host_architecture() -> &'static str {
+    if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+        "arm"
+    } else {
+        "x86"
+    }
+}
+
+fn host_bitness() -> &'static str {
+    if cfg!(target_pointer_width = "64") {
+        "64"
+    } else {
+        "32"
+    }
+}
+
+fn cdp_brands(brands: Vec<(String, String)>) -> Vec<Emulation::UserAgentBrandVersion> {
+    brands
+        .into_iter()
+        .map(|(brand, version)| Emulation::UserAgentBrandVersion { brand, version })
+        .collect()
+}
+
+fn page_cleared(transport: &Transport, session: &SessionId) -> bool {
+    matches!(
+        evaluate_js(transport, session, CLEARANCE_CHECK_JS, false),
+        Ok(serde_json::Value::Bool(true))
+    )
+}
+
+fn evaluate_js(
+    transport: &Transport,
+    session: &SessionId,
+    expression: &str,
+    await_promise: bool,
+) -> Result<serde_json::Value, String> {
+    let evaluated = transport
+        .call_method_on_target(
+            session.clone(),
+            Runtime::Evaluate {
+                expression: expression.into(),
+                object_group: None,
+                include_command_line_api: None,
+                silent: Some(true),
+                context_id: None,
+                return_by_value: Some(true),
+                generate_preview: None,
+                user_gesture: None,
+                await_promise: Some(await_promise),
+                throw_on_side_effect: None,
+                timeout: None,
+                disable_breaks: None,
+                repl_mode: None,
+                allow_unsafe_eval_blocked_by_csp: Some(true),
+                unique_context_id: None,
+                serialization_options: None,
+            },
+        )
+        .map_err(|e| format!("cannot evaluate browser state: {e}"))?;
+    if let Some(details) = evaluated.exception_details {
+        return Err(format!("browser evaluation failed: {}", details.text));
+    }
+    evaluated
+        .result
+        .value
+        .ok_or_else(|| "browser evaluation returned no value".to_string())
 }
 
 /// A writable directory for Chromium's crash dumps.

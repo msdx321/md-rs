@@ -6,22 +6,87 @@
 //! the `cf_clearance` cookie. A real browser therefore has to produce the
 //! cookie; [`crate::jav::source::browser`] does that, and this module holds the result.
 //!
-//! The cookie is bound to the IP **and** to the TLS fingerprint that earned it,
-//! so it is mutable shared state: it is replaced whenever a fresh one is
-//! minted, and every in-flight request picks up the current value.
+//! The cookie is bound to the IP and client fingerprint that earned it,
+//! including the user agent, platform, Client Hints and TLS/HTTP2 profile.
+//! It is therefore mutable shared state: a fresh mint replaces the value and
+//! every in-flight request picks up the current credentials.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-/// User agent used when the configuration does not name one.
-///
-/// The browser is the authority on this: it reports its own real user agent
-/// after minting the cookie. This fallback only covers requests made *before*
-/// the first mint, and it must name the same browser as the TLS fingerprint in
-/// [`crate::jav::source::http::EMULATION`] or Cloudflare sees the mismatch immediately.
-pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
-     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
+use wreq_util::Platform;
+
+use crate::jav::source::http::EMULATION_PLATFORM;
+
+const GREASE_CHARS: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
+const GREASE_VERSIONS: [&str; 3] = ["8", "99", "24"];
+const BRAND_ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+pub(crate) fn chrome_brand_versions(
+    major: u32,
+    full_version: Option<&str>,
+) -> Vec<(String, String)> {
+    let first = GREASE_CHARS[(major % GREASE_CHARS.len() as u32) as usize];
+    let second = GREASE_CHARS[((major + 1) % GREASE_CHARS.len() as u32) as usize];
+    let grease_brand = format!("Not{first}A{second}Brand");
+    let grease_major = GREASE_VERSIONS[(major % GREASE_VERSIONS.len() as u32) as usize];
+    let grease_version = match full_version {
+        Some(_) => format!("{grease_major}.0.0.0"),
+        None => grease_major.to_string(),
+    };
+    let chrome_version = full_version
+        .map(str::to_string)
+        .unwrap_or_else(|| major.to_string());
+    let entries = [
+        (grease_brand, grease_version),
+        ("Chromium".to_string(), chrome_version.clone()),
+        ("Google Chrome".to_string(), chrome_version),
+    ];
+    let order = BRAND_ORDERS[(major % BRAND_ORDERS.len() as u32) as usize];
+    let mut ordered: [Option<(String, String)>; 3] = [None, None, None];
+    for (entry, slot) in entries.into_iter().zip(order) {
+        ordered[slot] = Some(entry);
+    }
+    ordered.into_iter().flatten().collect()
+}
+
+pub(crate) fn sec_ch_ua_header(brands: &[(String, String)]) -> String {
+    brands
+        .iter()
+        .map(|(brand, version)| format!("\"{brand}\";v=\"{version}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(crate) fn sec_ch_ua_for_major(major: u32) -> String {
+    sec_ch_ua_header(&chrome_brand_versions(major, None))
+}
+
+pub(crate) fn host_platform_name() -> &'static str {
+    match EMULATION_PLATFORM {
+        Platform::Linux => "Linux",
+        Platform::MacOS => "macOS",
+        Platform::Windows => "Windows",
+        _ => "",
+    }
+}
+
+pub(crate) fn sec_ch_ua_platform_header() -> &'static str {
+    match EMULATION_PLATFORM {
+        Platform::Linux => "\"Linux\"",
+        Platform::MacOS => "\"macOS\"",
+        Platform::Windows => "\"Windows\"",
+        _ => "",
+    }
+}
 
 /// Failure of a cookie-mint attempt, reported back to whoever needed it.
 pub type MintError = String;
@@ -29,15 +94,13 @@ pub type MintError = String;
 /// The mint operation, supplied by the caller so this module stays free of any
 /// browser dependency.
 pub type MintFn = Arc<
-    dyn Fn(
-            String,
-        ) -> std::pin::Pin<
+    dyn Fn() -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<MintedCookie, MintError>> + Send>,
         > + Send
         + Sync,
 >;
 
-/// A freshly minted clearance cookie plus the user agent that earned it.
+/// A freshly minted clearance cookie plus the browser headers that earned it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MintedCookie {
     /// Non-empty bare `cf_clearance` value.
@@ -45,6 +108,19 @@ pub struct MintedCookie {
     /// The browser's own user agent. For the cookie to stay valid the HTTP
     /// client must send exactly this value.
     pub user_agent: String,
+    /// Browser `Sec-CH-UA` header value.
+    pub sec_ch_ua: String,
+    /// Browser `Sec-CH-UA-Platform` header value, including quotes.
+    pub sec_ch_ua_platform: String,
+}
+
+/// Complete identity attached to the current clearance cookie.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookieCredentials {
+    pub cookie: String,
+    pub user_agent: String,
+    pub sec_ch_ua: String,
+    pub sec_ch_ua_platform: String,
 }
 
 /// How a cookie came to be, surfaced in the UI.
@@ -69,6 +145,8 @@ impl CookieSource {
 struct CookieState {
     value: String,
     user_agent: String,
+    sec_ch_ua: String,
+    sec_ch_ua_platform: String,
     source: CookieSource,
     minted_at: Option<Instant>,
     refreshing: bool,
@@ -80,6 +158,8 @@ impl CookieState {
         Self {
             value: String::new(),
             user_agent: String::new(),
+            sec_ch_ua: String::new(),
+            sec_ch_ua_platform: String::new(),
             source: CookieSource::Manual,
             minted_at: None,
             refreshing: false,
@@ -179,23 +259,6 @@ impl CookieStore {
             .unwrap_or_default()
     }
 
-    /// The user agent that matches the current cookie.
-    ///
-    /// An empty stored value means "not overridden": fall back to the profile
-    /// default so a request never goes out with a blank or mismatched agent.
-    pub fn user_agent(&self) -> String {
-        let stored = self
-            .inner
-            .read()
-            .map(|s| s.user_agent.clone())
-            .unwrap_or_default();
-        if stored.trim().is_empty() {
-            DEFAULT_USER_AGENT.to_string()
-        } else {
-            stored
-        }
-    }
-
     pub fn snapshot(&self) -> CookieSnapshot {
         let state = self.inner.read().expect("cookie lock poisoned");
         CookieSnapshot {
@@ -224,6 +287,8 @@ impl CookieStore {
         state.value = cookie.into().trim().to_string();
         state.source = CookieSource::Manual;
         state.minted_at = None;
+        state.sec_ch_ua.clear();
+        state.sec_ch_ua_platform.clear();
         if let Some(ua) = user_agent {
             let ua = ua.trim().to_string();
             if !ua.is_empty() {
@@ -239,6 +304,8 @@ impl CookieStore {
         let ua = user_agent.into().trim().to_string();
         let mut state = self.inner.write().expect("cookie lock poisoned");
         state.user_agent = ua;
+        state.sec_ch_ua.clear();
+        state.sec_ch_ua_platform.clear();
     }
 
     fn install_minted(&self, minted: MintedCookie) {
@@ -246,18 +313,25 @@ impl CookieStore {
         if !minted.cookie.trim().is_empty() {
             state.value = minted.cookie.trim().to_string();
         }
-        if !minted.user_agent.trim().is_empty() {
-            state.user_agent = minted.user_agent.trim().to_string();
-        }
+        state.user_agent = minted.user_agent.trim().to_string();
+        state.sec_ch_ua = minted.sec_ch_ua.trim().to_string();
+        state.sec_ch_ua_platform = minted.sec_ch_ua_platform.trim().to_string();
         state.source = CookieSource::Browser;
         state.minted_at = Some(Instant::now());
     }
 
     /// Restore persisted browser credentials without claiming a new mint time.
-    pub(crate) fn restore(&self, cookie: String, user_agent: String) {
+    pub(crate) fn restore(&self, cookie: String, user_agent: String, derive_hints: bool) {
+        let (sec_ch_ua, sec_ch_ua_platform) = if derive_hints {
+            client_hints_from_user_agent(&user_agent)
+        } else {
+            (String::new(), String::new())
+        };
         let mut state = self.inner.write().expect("cookie lock poisoned");
         state.value = cookie;
         state.user_agent = user_agent;
+        state.sec_ch_ua = sec_ch_ua;
+        state.sec_ch_ua_platform = sec_ch_ua_platform;
         state.source = CookieSource::Browser;
         state.minted_at = None;
     }
@@ -276,7 +350,7 @@ impl CookieStore {
     pub async fn refresh_rejected(
         &self,
         reason: &str,
-        credentials: (String, String),
+        credentials: CookieCredentials,
     ) -> Result<(), MintError> {
         self.refresh_shared(reason, false, Some(credentials)).await
     }
@@ -285,7 +359,7 @@ impl CookieStore {
         &self,
         reason: &str,
         force: bool,
-        rejected: Option<(String, String)>,
+        rejected: Option<CookieCredentials>,
     ) -> Result<(), MintError> {
         let observed = self.generation.load(Ordering::Acquire);
         let store = self.clone();
@@ -312,18 +386,21 @@ impl CookieStore {
         &self,
         reason: &str,
         force: bool,
-        rejected: Option<(String, String)>,
+        rejected: Option<CookieCredentials>,
         observed: u64,
     ) -> Result<(), MintError> {
         let mut gate = self.gate.lock().await;
-        if rejected.is_some_and(|credentials| credentials != self.credentials()) {
+        if rejected
+            .as_ref()
+            .is_some_and(|credentials| credentials != &self.credentials())
+        {
             return Ok(());
         }
         if self.generation.load(Ordering::Acquire) != observed {
             return gate.last_result.clone();
         }
-        // Only failed attempts back off. Return the actual failure to every
-        // waiter instead of hiding it behind a misleading cooldown error.
+        // Failed or immediately rejected credentials back off. Return the
+        // actual failure instead of hiding it behind a misleading cooldown error.
         if !force
             && gate.last_result.is_err()
             && gate
@@ -349,7 +426,7 @@ impl CookieStore {
         let _refresh_status = RefreshStatus(self);
         self.changes.send_replace(());
         log::info!("minting a fresh cf_clearance cookie ({reason})");
-        let attempt = tokio::time::timeout(self.mint_timeout, mint_fn(self.user_agent())).await;
+        let attempt = tokio::time::timeout(self.mint_timeout, mint_fn()).await;
         gate.last_attempt = Some(Instant::now());
         let result = match attempt {
             Ok(Ok(minted)) if !minted.cookie.trim().is_empty() => {
@@ -370,6 +447,20 @@ impl CookieStore {
         result
     }
 
+    /// Record that a freshly minted cookie was rejected by the retry, so the
+    /// next refresh backs off instead of launching another browser immediately.
+    pub async fn mark_rejected(&self, credentials: &CookieCredentials, error: String) {
+        let mut gate = self.gate.lock().await;
+        if self.credentials() != *credentials {
+            return;
+        }
+        gate.last_attempt = Some(Instant::now());
+        gate.last_result = Err(error.clone());
+        self.inner.write().expect("cookie lock poisoned").last_error = Some(error);
+        drop(gate);
+        self.changes.send_replace(());
+    }
+
     /// Called with the refresh gate held so settings cannot race a mint.
     pub(crate) fn reconfigure(
         &self,
@@ -382,6 +473,8 @@ impl CookieStore {
             let mut state = self.inner.write().expect("cookie lock poisoned");
             state.value = cookie.trim().to_string();
             state.user_agent = user_agent.trim().to_string();
+            state.sec_ch_ua.clear();
+            state.sec_ch_ua_platform.clear();
             state.source = CookieSource::Manual;
             state.minted_at = None;
         }
@@ -392,16 +485,63 @@ impl CookieStore {
         self.changes.send_replace(());
     }
 
-    /// Read the cookie and its matching user agent under a single lock.
-    pub fn credentials(&self) -> (String, String) {
+    /// Read the cookie and its matching browser headers under a single lock.
+    pub fn credentials(&self) -> CookieCredentials {
         let state = self.inner.read().expect("cookie lock poisoned");
-        let ua = if state.user_agent.is_empty() {
-            DEFAULT_USER_AGENT
-        } else {
-            &state.user_agent
-        };
-        (state.value.clone(), ua.to_string())
+        CookieCredentials {
+            cookie: state.value.clone(),
+            user_agent: state.user_agent.clone(),
+            sec_ch_ua: state.sec_ch_ua.clone(),
+            sec_ch_ua_platform: state.sec_ch_ua_platform.clone(),
+        }
     }
+}
+
+/// Whether a persisted browser UA can belong to the current host platform.
+pub(crate) fn user_agent_compatible_with_host(user_agent: &str) -> bool {
+    let ua = user_agent.trim().to_ascii_lowercase();
+    if ua.is_empty() {
+        return false;
+    }
+    match EMULATION_PLATFORM {
+        Platform::Linux => {
+            !ua.contains("macintosh")
+                && !ua.contains("mac os x")
+                && !ua.contains("windows")
+                && !ua.contains("android")
+                && !ua.contains("iphone")
+                && !ua.contains("ipad")
+        }
+        Platform::MacOS => {
+            !ua.contains("windows")
+                && !ua.contains("linux")
+                && !ua.contains("x11")
+                && !ua.contains("android")
+                && !ua.contains("iphone")
+                && !ua.contains("ipad")
+        }
+        Platform::Windows => {
+            !ua.contains("macintosh")
+                && !ua.contains("mac os x")
+                && !ua.contains("linux")
+                && !ua.contains("x11")
+                && !ua.contains("android")
+                && !ua.contains("iphone")
+                && !ua.contains("ipad")
+        }
+        _ => true,
+    }
+}
+
+fn client_hints_from_user_agent(user_agent: &str) -> (String, String) {
+    let major = user_agent
+        .split("Chrome/")
+        .nth(1)
+        .or_else(|| user_agent.split("Chromium/").nth(1))
+        .and_then(|rest| rest.split(['.', ' ', ';']).next())
+        .and_then(|major| major.parse::<u32>().ok());
+    let sec_ch_ua = major.map(sec_ch_ua_for_major).unwrap_or_default();
+    (sec_ch_ua, sec_ch_ua_platform_header().to_string())
 }
 
 /// Clear the in-progress status even when the async mint is cancelled.
@@ -423,12 +563,26 @@ impl Drop for RefreshStatus<'_> {
 /// Covers the legacy script challenge and the modern managed/orchestrate
 /// interstitial, which share the `Just a moment...` title.
 pub fn is_cloudflare_challenge(body: &str) -> bool {
-    body.contains("Just a moment...")
-        || body.contains("cf-challenge")
-        || body.contains("cf_chl_opt")
-        || body.contains("challenge-platform")
-        || body.contains("_cf_chl_")
-        || (body.contains("cloudflare") && body.contains("checking your browser"))
+    let lower = body.to_ascii_lowercase();
+    let orchestrate_challenge = lower.contains("orchestrate/chl_page")
+        || lower.contains("orchestrate/managed")
+        || (lower.contains("/cdn-cgi/challenge-platform/h/") && lower.contains("orchestrate/"));
+    let challenge_dom = [
+        "challenge-stage",
+        "challenge-running",
+        "challenge-form",
+        "cf-wrapper",
+        "cf-error-details",
+    ]
+    .iter()
+    .any(|id| lower.contains(&format!("id=\"{id}\"")) || lower.contains(&format!("id='{id}'")));
+    lower.contains("<title>just a moment")
+        || lower.contains("<title>attention required")
+        || lower.contains("cf-challenge")
+        || lower.contains("cf_chl_opt")
+        || lower.contains("_cf_chl_")
+        || orchestrate_challenge
+        || challenge_dom
 }
 
 /// True when an error message looks like a Cloudflare rejection.
@@ -450,7 +604,16 @@ mod tests {
         assert!(is_cloudflare_challenge(
             "<title>Just a moment...</title><script src=\"/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1?ray=x\">"
         ));
+        assert!(is_cloudflare_challenge(
+            "<title>Attention Required! | Cloudflare</title>"
+        ));
         assert!(is_cloudflare_challenge("window._cf_chl_opt = {}"));
+        assert!(!is_cloudflare_challenge(include_str!(
+            "../fixtures/missav_listing.html"
+        )));
+        assert!(!is_cloudflare_challenge(include_str!(
+            "../fixtures/missav_video.html"
+        )));
         assert!(!is_cloudflare_challenge("<title>Popular</title>"));
     }
 
@@ -465,7 +628,7 @@ mod tests {
     fn manual_cookie_is_visible_immediately() {
         let store = CookieStore::new("abc", "ua/1", None);
         assert_eq!(store.cookie(), "abc");
-        assert_eq!(store.user_agent(), "ua/1");
+        assert_eq!(store.credentials().user_agent, "ua/1");
         let snap = store.snapshot();
         assert!(snap.configured);
         assert_eq!(snap.source, CookieSource::Manual);
@@ -477,21 +640,28 @@ mod tests {
         let store = CookieStore::new("old", "ua", None);
         store.set_manual("new", None);
         assert_eq!(store.cookie(), "new");
-        assert_eq!(store.user_agent(), "ua", "ua is untouched without a hint");
+        assert_eq!(
+            store.credentials().user_agent,
+            "ua",
+            "ua is untouched without a hint"
+        );
         store.set_manual("other", Some("ua2".into()));
-        assert_eq!(store.user_agent(), "ua2");
+        assert_eq!(store.credentials().user_agent, "ua2");
     }
 
     #[test]
-    fn empty_user_agent_falls_back_to_the_profile_default() {
+    fn empty_user_agent_leaves_headers_to_the_http_client() {
         let store = CookieStore::new("abc", "", None);
-        assert_eq!(store.user_agent(), DEFAULT_USER_AGENT);
+        let credentials = store.credentials();
+        assert!(credentials.user_agent.is_empty());
+        assert!(credentials.sec_ch_ua.is_empty());
+        assert!(credentials.sec_ch_ua_platform.is_empty());
         // An explicit override wins.
         store.set_user_agent("Custom/1.0");
-        assert_eq!(store.user_agent(), "Custom/1.0");
-        // And setting it back to blank restores the fallback.
+        assert_eq!(store.credentials().user_agent, "Custom/1.0");
+        // And setting it back to blank restores the client defaults.
         store.set_user_agent("   ");
-        assert_eq!(store.user_agent(), DEFAULT_USER_AGENT);
+        assert!(store.credentials().user_agent.is_empty());
     }
 
     #[test]
@@ -509,11 +679,13 @@ mod tests {
 
     #[test]
     fn refresh_installs_the_minted_cookie() {
-        let mint: MintFn = Arc::new(|_ua| {
+        let mint: MintFn = Arc::new(|| {
             Box::pin(async {
                 Ok(MintedCookie {
                     cookie: "fresh".into(),
-                    user_agent: "Chrome/149".into(),
+                    user_agent: "Chrome/152".into(),
+                    sec_ch_ua: "\"Google Chrome\";v=\"152\", \"Chromium\";v=\"152\"".into(),
+                    sec_ch_ua_platform: "\"Linux\"".into(),
                 })
             })
         });
@@ -526,7 +698,13 @@ mod tests {
             .block_on(store.refresh("test", true))
             .unwrap();
         assert_eq!(store.cookie(), "fresh");
-        assert_eq!(store.user_agent(), "Chrome/149");
+        let credentials = store.credentials();
+        assert_eq!(credentials.user_agent, "Chrome/152");
+        assert_eq!(
+            credentials.sec_ch_ua,
+            "\"Google Chrome\";v=\"152\", \"Chromium\";v=\"152\""
+        );
+        assert_eq!(credentials.sec_ch_ua_platform, "\"Linux\"");
         let snap = store.snapshot();
         assert_eq!(snap.source, CookieSource::Browser);
         assert!(snap.age_secs.is_some());
@@ -540,7 +718,7 @@ mod tests {
         let counter = Arc::clone(&calls);
         let release = Arc::new(tokio::sync::Notify::new());
         let mint_release = Arc::clone(&release);
-        let mint: MintFn = Arc::new(move |_ua| {
+        let mint: MintFn = Arc::new(move || {
             let counter = Arc::clone(&counter);
             let release = Arc::clone(&mint_release);
             Box::pin(async move {
@@ -548,7 +726,9 @@ mod tests {
                 release.notified().await;
                 Ok(MintedCookie {
                     cookie: "fresh".into(),
-                    user_agent: "Chrome/149".into(),
+                    user_agent: "Chrome/152".into(),
+                    sec_ch_ua: String::new(),
+                    sec_ch_ua_platform: String::new(),
                 })
             })
         });
@@ -591,7 +771,7 @@ mod tests {
     fn cooldown_preserves_failure_until_forced_retry() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
-        let mint: MintFn = Arc::new(move |_ua| {
+        let mint: MintFn = Arc::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Err("challenge failed".into()) })
         });
@@ -618,7 +798,7 @@ mod tests {
         let release = Arc::new(tokio::sync::Notify::new());
         let entered_mint = entered.clone();
         let release_mint = release.clone();
-        let mint: MintFn = Arc::new(move |_| {
+        let mint: MintFn = Arc::new(move || {
             let entered = entered_mint.clone();
             let release = release_mint.clone();
             Box::pin(async move {
@@ -627,6 +807,8 @@ mod tests {
                 Ok(MintedCookie {
                     cookie: "fixture".into(),
                     user_agent: "fixture".into(),
+                    sec_ch_ua: String::new(),
+                    sec_ch_ua_platform: String::new(),
                 })
             })
         });
