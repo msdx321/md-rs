@@ -138,7 +138,18 @@ async function refresh() {
   }
 }
 
-panel.addEventListener('toggle', refresh);
+const toggle = $('toggle-logs');
+toggle.onclick = () => { panel.open = !panel.open; };
+panel.addEventListener('toggle', () => {
+  toggle.setAttribute('aria-expanded', String(panel.open));
+  if (panel.open) {
+    search.focus();
+    refresh();
+  } else toggle.focus();
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && panel.open) panel.open = false;
+});
 search.addEventListener('input', render);
 level.addEventListener('change', () => {
   try { localStorage.setItem(levelKey, level.value); } catch {}

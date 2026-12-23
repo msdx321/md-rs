@@ -111,27 +111,34 @@ function renderRun(prefix, scheduler, signature) {
 }
 
 function renderSummary() {
-  $('overview-active').textContent = telegram && libraries.every(lib => lib.status)
-    ? libraries.reduce((sum, lib) => sum + lib.status.active_tasks, telegram.active_count) : '—';
   if (telegram) {
     historyPeriod("telegram", telegram.history_retention_days);
-    $('overview-telegram-size').textContent = sizeLabel(telegram.downloaded_bytes);
     $('telegram-saved').textContent = sizeLabel(telegram.downloaded_bytes);
     renderTelegramRun(telegram);
     $('telegram-next-run').textContent = telegram.paused ? 'Paused' : telegram.next_run_at ? dateTime(telegram.next_run_at) : '—';
     $('telegram-transfers').textContent = telegram.paused ? 'Paused' : `${telegram.active_count} active`;
   }
-  for (const { id, status, run } of libraries) {
+  const alerts = [];
+  if (telegram && !['ready', 'working'].includes(telegram.login.step)) alerts.push(['Telegram sign-in required', '/telegram/']);
+  for (const { id, name, status, run } of libraries) {
     if (!status) continue;
+    if (status.login_error || status.cookie_error) alerts.push([`${name} needs access`, `/${id}/#preferences`]);
     historyPeriod(id, status.history_retention_days);
     const size = bytes(status.downloaded_bytes);
-    $(`overview-${id}-size`).textContent = size;
     $(`${id}-saved`).textContent = size;
     $(`${id}-transfers`).textContent = `${status.active_tasks} active`;
     renderRun(id, status.scheduler, run);
     $(`${id}-next-run`).textContent = !status.scheduler.enabled ? 'Disabled'
       : status.scheduler.next_run_at ? dateTime(status.scheduler.next_run_at) : 'Waiting for next run';
   }
+  reconcileRows($('source-alerts'), alerts.map(([message, url]) => {
+    const link = document.createElement('a');
+    link.dataset.rowId = url;
+    link.href = url;
+    link.textContent = message;
+    return link;
+  }));
+  queueActivity();
 }
 
 // Queued tasks have neither bytes nor speed yet; show only what is known.
@@ -146,15 +153,15 @@ function activeDownloads() {
   return [
     ...(telegram?.active || []).map((item) => ({
       id: item.id != null ? `telegram:${item.id}` : `telegram:${item.msg_id}:${item.path}`,
-      source: 'Telegram', name: item.file_name,
+      source: 'Telegram', name: item.file_name, state: telegram.paused ? 'paused' : 'running',
       detail: `${item.source_name ? `${item.source_name} · ` : ''}${telegram.paused ? 'Paused' : `${sizeLabel(item.downloaded)} / ${sizeLabel(item.total)}`}`,
       progress: item.percent, status: telegram.paused ? 'Paused' : sizeLabel(item.speed),
     })),
     ...libraries.flatMap(({ id, name, tasks }) => (tasks || [])
       .filter(task => !terminal.has(task.state))
       .map(task => ({
-        id: `${id}:${task.id}`, source: name, name: task.title || task.id,
-        detail: `${label(task.state)} · ${label(task.phase)}`,
+        id: `${id}:${task.id}`, source: name, state: task.state, name: task.title || task.id,
+        detail: label(task.phase || task.state),
         progress: id === 'jav' && task.total_segments ? task.done_segments / task.total_segments * 100
           : task.total_bytes ? task.downloaded_bytes / task.total_bytes * 100 : null,
         status: libraryTransfer(task),
@@ -191,12 +198,16 @@ function renderRows(target, rows, empty) {
     row.className = 'overview-row';
     row.dataset.rowId = item.id;
     const main = document.createElement('div');
-    const title = document.createElement('h3');
+    const title = document.createElement('a');
+    title.href = '/' + item.id.split(':')[0] + '/#' + ('progress' in item ? 'tasks' : 'history');
     title.className = 'overview-name';
     title.textContent = item.name;
     const detail = document.createElement('div');
     detail.className = 'overview-detail';
-    detail.textContent = `${item.source} · ${item.detail}`;
+    const source = document.createElement('span');
+    source.className = 'tag';
+    source.textContent = item.source;
+    detail.append(source, item.detail);
     main.append(title, detail);
     const status = document.createElement('div');
     status.className = 'overview-progress';
@@ -247,12 +258,48 @@ function renderActivity() {
   // Updating a Map entry keeps its position; only new tasks go at the end.
   for (const item of downloads) activityRows.set(item.id, item);
   const rows = [...activityRows.values()];
-  $('activity-count').textContent = `${rows.length} active`;
-  renderRows($('overview-downloads'), rows, telegram && libraries.every(lib => lib.tasks) ? 'All caught up. New downloads will appear here.' : 'Waiting for all modules…');
+  const running = rows.filter(row => row.state === 'running');
+  const ready = telegram && libraries.every(lib => lib.tasks && lib.status);
+  const scanning = telegram?.scan?.running || libraries.some(lib => lib.status?.scheduler.running);
+  $('activity-count').textContent = running.length ? `${running.length} running` : '';
+  const empty = !ready ? 'Waiting for all sources…' : scanning ? 'Scanning for downloads…'
+    : rows.length ? 'No transfers running' : 'No active downloads';
+  const preview = running.slice(0, matchMedia('(max-width: 600px)').matches ? 3 : 6);
+  renderRows($('overview-downloads'), preview, empty);
+  const links = [];
+  const visible = new Set(preview);
+  for (const {id, name, tasks} of [{id: 'telegram', name: 'Telegram'}, ...libraries]) {
+    const extra = rows.filter(row => !visible.has(row) && row.id.startsWith(id + ':'));
+    const counts = ['running', 'queued', 'paused'].map(state => {
+      const n = extra.filter(row => row.state === state).length;
+      return n ? n + ' ' + state : '';
+    }).filter(Boolean);
+    const failed = tasks?.filter(task => task.state === 'failed').length;
+    if (!failed && !counts.length) continue;
+    const link = document.createElement('a');
+    link.dataset.rowId = id;
+    link.href = '/' + id + '/#tasks';
+    link.textContent = name;
+    for (const text of counts) {
+      const count = document.createElement('span');
+      count.className = 'tag';
+      count.textContent = text;
+      link.append(count);
+    }
+    if (failed) {
+      const error = document.createElement('span');
+      error.className = 'tag failed';
+      error.textContent = failed + ' failed';
+      link.append(error);
+    }
+    links.push(link);
+  }
+  reconcileRows($('backlog'), links);
 }
 function renderHistory() {
   renderRows($('overview-history'), recentDownloads(), telegramHistory && libraries.every(lib => lib.history) ? 'No downloads recorded yet' : 'Waiting for all modules…');
 }
+globalThis.matchMedia?.('(max-width: 600px)').addEventListener('change', queueActivity);
 const taskErrors = new Set();
 const historyErrors = new Set();
 function refreshError(errors, provider, failed, target, message) {

@@ -1,7 +1,14 @@
+<nav class="settings-nav" aria-label="Settings sections">
+  <a href="#storage">Storage</a>
+  <a href="#download-speed">Bandwidth</a>
+  <a href="#video-resolution">Resolution</a>
+  <a href="#schedules">Schedules</a>
+  <a href="#server">Web server</a>
+</nav>
 <form id="common-settings">
   <fieldset id="common-fields" disabled>
     <div class="settings-grid">
-      <section class="settings-card full">
+      <section class="settings-card full" id="storage">
         <h2>Storage &amp; history</h2>
         <p>Choose where your media is saved. Paths are relative to the application data directory; changes apply to new downloads.</p>
         <div class="form">
@@ -37,8 +44,9 @@
         </div>
         <p class="hint">Choose “Use global” to inherit the global minimum or “No filtering” to disable it for that service. Changes apply to new attempts, including resumes, not active downloads or existing files. Unknown resolutions are allowed. JAV checks the stream selected by its quality preference; 91Porn probes MP4 metadata, not the HD badge; Pornhub uses the selected MP4 variant's dimensions.</p>
       </section>
-      <section class="settings-card" data-schedule="telegram">
-        <h2>Telegram schedule</h2>
+      <h2 id="schedules">Schedules</h2>
+      <details class="schedule" data-schedule="telegram" id="telegram-schedule">
+        <summary>Telegram<span id="telegram-summary"></span></summary>
         <p>Choose when to check for new media.</p>
         <div class="form">
           <div class="field"><label for="telegram-enabled">Automatic runs</label><select id="telegram-enabled"><option value="true">Enabled</option><option value="false">Disabled</option></select></div>
@@ -47,9 +55,9 @@
           <div class="field"><label for="telegram-daily_time">Daily time</label><input id="telegram-daily_time" type="time" required><span class="hint">Uses the server’s local timezone.</span></div>
           <div class="field"><label for="telegram-run_on_start">Run on startup</label><select id="telegram-run_on_start"><option value="false">No</option><option value="true">Yes</option></select></div>
         </div>
-      </section>
-      <section class="settings-card" data-schedule="jav">
-        <h2>JAV schedule</h2>
+      </details>
+      <details class="schedule" data-schedule="jav" id="jav-schedule">
+        <summary>JAV<span id="jav-summary"></span></summary>
         <p>Choose when to check for new media.</p>
         <div class="form">
           <div class="field"><label for="jav-enabled">Automatic runs</label><select id="jav-enabled"><option value="true">Enabled</option><option value="false">Disabled</option></select></div>
@@ -58,9 +66,9 @@
           <div class="field"><label for="jav-daily_time">Daily time</label><input id="jav-daily_time" type="time" required><span class="hint">Uses the server’s local timezone.</span></div>
           <div class="field"><label for="jav-run_on_start">Run on startup</label><select id="jav-run_on_start"><option value="false">No</option><option value="true">Yes</option></select></div>
         </div>
-      </section>
-      <section class="settings-card" data-schedule="p91">
-        <h2>91Porn schedule</h2>
+      </details>
+      <details class="schedule" data-schedule="p91" id="p91-schedule">
+        <summary>91Porn<span id="p91-summary"></span></summary>
         <p>Choose when to check for new media.</p>
         <div class="form">
           <div class="field"><label for="p91-enabled">Automatic runs</label><select id="p91-enabled"><option value="true">Enabled</option><option value="false">Disabled</option></select></div>
@@ -69,10 +77,10 @@
           <div class="field"><label for="p91-daily_time">Daily time</label><input id="p91-daily_time" type="time" required><span class="hint">Uses the server’s local timezone.</span></div>
           <div class="field"><label for="p91-run_on_start">Run on startup</label><select id="p91-run_on_start"><option value="false">No</option><option value="true">Yes</option></select></div>
         </div>
-      </section>
-      <section class="settings-card" data-schedule="pornhub">
-        <h2>Pornhub schedule</h2>
-        <p>Choose when to check the Recommended feed for new media.</p>
+      </details>
+      <details class="schedule" data-schedule="pornhub" id="pornhub-schedule">
+        <summary>Pornhub<span id="pornhub-summary"></span></summary>
+        <p>Choose when to check your configured sources.</p>
         <div class="form">
           <div class="field"><label for="pornhub-enabled">Automatic runs</label><select id="pornhub-enabled"><option value="true">Enabled</option><option value="false">Disabled</option></select></div>
           <div class="field"><label for="pornhub-mode">Run mode</label><select id="pornhub-mode"><option value="periodic">Periodically</option><option value="daily">Daily</option></select></div>
@@ -80,9 +88,9 @@
           <div class="field"><label for="pornhub-daily_time">Daily time</label><input id="pornhub-daily_time" type="time" required><span class="hint">Uses the server’s local timezone.</span></div>
           <div class="field"><label for="pornhub-run_on_start">Run on startup</label><select id="pornhub-run_on_start"><option value="false">No</option><option value="true">Yes</option></select></div>
         </div>
-      </section>
+      </details>
     </div>
-    <details class="settings-advanced"><summary>Web server <span>Host and port · restart required</span></summary>
+    <details class="settings-advanced" id="server"><summary>Web server <span>Host and port · restart required</span></summary>
       <div class="settings-grid"><div class="settings-card full"><div class="form">
         <div class="field"><label for="host">Bind host</label><input id="host" required></div>
         <div class="field"><label for="port">Port</label><input id="port" type="number" min="1" max="65535" required></div>
@@ -95,4 +103,3 @@
     <div class="settings-save-actions"><button type="button" id="reload-settings" disabled>Discard changes</button><button id="save-settings" type="submit" class="primary" disabled>Save settings</button></div>
   </div>
 </form>
-    {{log_panel}}

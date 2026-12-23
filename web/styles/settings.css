@@ -1,6 +1,21 @@
-#common-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
-#common-settings h2 { margin: 0; font-size: 18px; letter-spacing: -.025em; }
-#common-settings .settings-card p { color: var(--muted); margin: 6px 0 18px; font-size: 13px; }
-#common-settings .settings-card { padding: 24px; }
+.settings .shell { display: grid; grid-template-columns: 200px minmax(0, 860px); gap: 12px 4vw; }
+.settings .topbar { grid-column: 1/-1; }
+.settings-nav { display: flex; flex-direction: column; align-self: start; position: sticky; top: 20px; }
+.settings-nav a { padding: 10px 12px; border-radius: var(--radius); color: var(--muted); font-weight: 500; text-decoration: none; }
+.settings-nav a:hover { background: var(--panel-2); color: var(--text); }
+.settings-nav a[aria-current] { color: var(--accent); background: var(--accent-soft); }
+#common-settings { min-width: 0; }
+#common-fields [id] { scroll-margin-top: 20px; }
+#storage { padding-top: 6px; }
+#schedules { padding: 26px 0 12px; }
+.schedule { border-bottom: 1px solid var(--border); }
+.schedule summary { padding: 15px 0; }
+.schedule summary span { float: right; color: var(--muted); font-weight: 400; }
+.schedule > p { margin: 0 0 16px; color: var(--muted); }
+.schedule[open] { padding-bottom: 22px; }
 #settings-result { margin-top: 20px; }
-@media (max-width: 520px) { #common-settings .settings-card { padding: 18px; } }
+@media (max-width: 760px) {
+  .settings .shell { display: block; }
+  .settings-nav { flex-direction: row; flex-wrap: wrap; position: static; margin-bottom: 14px; }
+  .settings-nav a { white-space: nowrap; padding: 10px 6px; font-size: 12px; }
+}

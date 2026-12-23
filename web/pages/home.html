@@ -1,66 +1,50 @@
-<header class="dashboard-title">
-  <div><h1>Overview</h1><p class="muted">Downloads, module status, and recent activity in one place.</p></div>
-  <span class="live-note">Updates automatically</span>
-</header>
-<section class="stats-grid dashboard-stats" aria-label="All modules summary">
-  <div class="stat"><span>Active transfers <small>All modules</small></span><strong id="overview-active">—</strong></div>
-  <div class="stat"><span>Telegram data saved <small data-history-days="telegram">Last 30 days</small></span><strong id="overview-telegram-size">—</strong></div>
-  <div class="stat"><span>JAV data saved <small data-history-days="jav">Last 30 days</small></span><strong id="overview-jav-size">—</strong></div>
-  <div class="stat"><span>91Porn data saved <small data-history-days="p91">Last 30 days</small></span><strong id="overview-p91-size">—</strong></div>
-  <div class="stat"><span>Pornhub data saved <small data-history-days="pornhub">Last 30 days</small></span><strong id="overview-pornhub-size">—</strong></div>
-</section>
-<section class="module-grid" aria-label="Module status">
-  <article class="panel module-card" data-module="telegram">
-    <header><h2><span class="module-mark" aria-hidden="true">T</span>Telegram</h2><span id="telegram-connection" class="pill" role="status">Connecting</span></header>
-    <div class="run-summary">
-      <p id="telegram-status">Waiting for Telegram status…</p>
-      <div id="telegram-last-run" hidden>
-        <p id="telegram-run-label"></p>
-        <div id="telegram-run-counts" class="run-counts"></div>
-        <details id="telegram-run-details"><summary>Run details</summary><ul id="telegram-run-breakdown"></ul></details>
-      </div>
-    </div>
-    <dl><div><dt>Data saved <span data-history-days="telegram">· 30 days</span></dt><dd id="telegram-saved">—</dd></div><div><dt>Next scheduled run</dt><dd id="telegram-next-run">—</dd></div></dl>
-    <footer><span id="telegram-transfers" class="muted">—</span><a href="/telegram/">Open Telegram <span aria-hidden="true">↗</span></a></footer>
-  </article>
-  <article class="panel module-card" data-module="jav">
-    <header><h2><span class="module-mark" aria-hidden="true">J</span>JAV</h2><span id="jav-connection" class="pill" role="status">Connecting</span></header>
-    <div class="run-summary">
-      <p id="jav-status">Waiting for JAV status…</p>
-      <div id="jav-run-counts" class="run-counts" hidden></div>
-      <details id="jav-run-details" hidden><summary>Run details</summary><ul id="jav-run-breakdown"></ul></details>
-    </div>
-    <dl><div><dt>Data saved <span data-history-days="jav">· 30 days</span></dt><dd id="jav-saved">—</dd></div><div><dt>Next scheduled run</dt><dd id="jav-next-run">—</dd></div></dl>
-    <footer><span id="jav-transfers" class="muted">—</span><a href="/jav/">Open JAV <span aria-hidden="true">↗</span></a></footer>
-  </article>
-  <article class="panel module-card" data-module="p91">
-    <header><h2><span class="module-mark" aria-hidden="true">91</span>91Porn</h2><span id="p91-connection" class="pill" role="status">Connecting</span></header>
-    <div class="run-summary">
-      <p id="p91-status">Waiting for 91Porn status…</p>
-      <div id="p91-run-counts" class="run-counts" hidden></div>
-      <details id="p91-run-details" hidden><summary>Run details</summary><ul id="p91-run-breakdown"></ul></details>
-    </div>
-    <dl><div><dt>Data saved <span data-history-days="p91">· 30 days</span></dt><dd id="p91-saved">—</dd></div><div><dt>Next scheduled run</dt><dd id="p91-next-run">—</dd></div></dl>
-    <footer><span id="p91-transfers" class="muted">—</span><a href="/p91/">Open 91Porn <span aria-hidden="true">↗</span></a></footer>
-  </article>
-  <article class="panel module-card" data-module="pornhub">
-    <header><h2><span class="module-mark" aria-hidden="true">P</span>Pornhub</h2><span id="pornhub-connection" class="pill" role="status">Connecting</span></header>
-    <div class="run-summary">
-      <p id="pornhub-status">Waiting for Pornhub status…</p>
-      <div id="pornhub-run-counts" class="run-counts" hidden></div>
-      <details id="pornhub-run-details" hidden><summary>Run details</summary><ul id="pornhub-run-breakdown"></ul></details>
-    </div>
-    <dl><div><dt>Data saved <span data-history-days="pornhub">· 30 days</span></dt><dd id="pornhub-saved">—</dd></div><div><dt>Next scheduled run</dt><dd id="pornhub-next-run">—</dd></div></dl>
-    <footer><span id="pornhub-transfers" class="muted">—</span><a href="/pornhub/">Open Pornhub <span aria-hidden="true">↗</span></a></footer>
-  </article>
-</section>
-<section class="panel dashboard-section" aria-labelledby="activity-heading">
-  <header><h2 id="activity-heading">Current downloads</h2><span id="activity-count" class="muted">Loading…</span></header>
+<div id="source-alerts" role="status"></div>
+<section class="downloads" aria-labelledby="activity-heading">
+  <header><h1 id="activity-heading">Downloads</h1><span id="activity-count" class="tag running">Loading…</span></header>
   <p id="activity-error" class="request-status is-error" role="status" hidden></p>
   <div id="overview-downloads"><p class="empty">Waiting for download status…</p></div>
+  <div id="backlog"></div>
 </section>
-<section class="panel dashboard-section" aria-labelledby="recent-heading">
-  <header><h2 id="recent-heading">Recent activity</h2><span class="muted">Latest 10 records</span></header>
+<aside aria-label="Sources">
+  <h2>Sources</h2>
+  <article data-module="telegram">
+    <header><h3><a href="/telegram/">Telegram</a></h3><a id="telegram-transfers" class="tag" href="/telegram/#tasks">—</a><span id="telegram-connection" class="pill" role="status">Connecting</span></header>
+    <p class="source-fact"><span>Next run</span><span id="telegram-next-run">—</span></p>
+    <p class="source-fact"><span>Saved <span data-history-days="telegram"></span></span><a id="telegram-saved" href="/telegram/#history">—</a></p>
+    <p id="telegram-status">Waiting for status…</p>
+    <div id="telegram-last-run" hidden>
+      <p id="telegram-run-label"></p>
+      <div id="telegram-run-counts" class="run-counts"></div>
+      <details id="telegram-run-details"><summary>Run details</summary><ul id="telegram-run-breakdown"></ul></details>
+    </div>
+  </article>
+  <article data-module="jav">
+    <header><h3><a href="/jav/">JAV</a></h3><a id="jav-transfers" class="tag" href="/jav/#tasks">—</a><span id="jav-connection" class="pill" role="status">Connecting</span></header>
+    <p class="source-fact"><span>Next run</span><span id="jav-next-run">—</span></p>
+    <p class="source-fact"><span>Saved <span data-history-days="jav"></span></span><a id="jav-saved" href="/jav/#history">—</a></p>
+    <p id="jav-status">Waiting for status…</p>
+    <div id="jav-run-counts" class="run-counts" hidden></div>
+    <details id="jav-run-details" hidden><summary>Run details</summary><ul id="jav-run-breakdown"></ul></details>
+  </article>
+  <article data-module="p91">
+    <header><h3><a href="/p91/">91Porn</a></h3><a id="p91-transfers" class="tag" href="/p91/#tasks">—</a><span id="p91-connection" class="pill" role="status">Connecting</span></header>
+    <p class="source-fact"><span>Next run</span><span id="p91-next-run">—</span></p>
+    <p class="source-fact"><span>Saved <span data-history-days="p91"></span></span><a id="p91-saved" href="/p91/#history">—</a></p>
+    <p id="p91-status">Waiting for status…</p>
+    <div id="p91-run-counts" class="run-counts" hidden></div>
+    <details id="p91-run-details" hidden><summary>Run details</summary><ul id="p91-run-breakdown"></ul></details>
+  </article>
+  <article data-module="pornhub">
+    <header><h3><a href="/pornhub/">Pornhub</a></h3><a id="pornhub-transfers" class="tag" href="/pornhub/#tasks">—</a><span id="pornhub-connection" class="pill" role="status">Connecting</span></header>
+    <p class="source-fact"><span>Next run</span><span id="pornhub-next-run">—</span></p>
+    <p class="source-fact"><span>Saved <span data-history-days="pornhub"></span></span><a id="pornhub-saved" href="/pornhub/#history">—</a></p>
+    <p id="pornhub-status">Waiting for status…</p>
+    <div id="pornhub-run-counts" class="run-counts" hidden></div>
+    <details id="pornhub-run-details" hidden><summary>Run details</summary><ul id="pornhub-run-breakdown"></ul></details>
+  </article>
+</aside>
+<section class="recent" aria-labelledby="recent-heading">
+  <header><h2 id="recent-heading">Recent</h2><span class="muted">Last 10 downloads</span></header>
   <p id="history-error" class="request-status is-error" role="status" hidden></p>
   <div id="overview-history"><p class="empty">Loading recent activity…</p></div>
 </section>

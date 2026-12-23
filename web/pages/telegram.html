@@ -1,22 +1,3 @@
-<section id="login-panel" class="panel login-panel" aria-labelledby="login-heading" hidden>
-  <h2 id="login-heading">Connect Telegram</h2>
-  <p id="login-message" role="status" aria-live="polite">Connecting to Telegram…</p>
-  <form id="login-form" autocomplete="off">
-    <div id="login-value-field" class="login-field" hidden>
-      <label id="login-value-label" for="login-value">Value</label>
-      <input id="login-value" name="login_value" maxlength="1024" spellcheck="false">
-    </div>
-    <div id="login-hash-field" class="login-field" hidden>
-      <label for="login-hash">API hash</label>
-      <input id="login-hash" name="api_hash" type="password" autocomplete="off" maxlength="32" spellcheck="false">
-    </div>
-    <p id="login-help" class="hint" hidden>Use the API ID and API hash from your Telegram application. They are saved locally so you only need to enter them once.</p>
-    <p id="login-error" class="request-status is-error" role="alert"></p>
-    <button id="login-submit" class="primary-button" type="submit" disabled>Continue</button>
-    <button id="login-reset" class="secondary-button" type="button" hidden>Change API credentials</button>
-  </form>
-</section>
-
 <section class="stats-grid" aria-label="Download summary">
   <div class="stat"><span>Files saved <small data-history-days="telegram">Last 30 days</small></span><strong id="downloaded-files">—</strong></div>
   <div class="stat"><span>Data saved <small data-history-days="telegram">Last 30 days</small></span><strong id="downloaded-bytes">—</strong></div>
@@ -24,36 +5,85 @@
 </section>
 
 <div class="control-panel">
-  <div class="control-copy"><h2>Scheduled downloads</h2><p>Save new media from subscribed chats. Already saved files are skipped.</p>
-    <div class="status-row"><span class="pill" id="pill-login" role="status">Checking login</span><span class="pill" id="status" role="status">Starting</span></div>
-  </div>
+  <div class="status-row"><span class="pill" id="pill-login" role="status">Checking login</span><span class="pill" id="status" role="status">Starting</span></div>
   <button class="primary" id="btn-run" disabled>Run now</button>
 </div>
 
 <section class="panel">
-  <nav role="tablist" aria-label="Download activity">
-    <button id="browse-tab" type="button" role="tab" aria-selected="false" aria-controls="telegram-browse" tabindex="-1">Browse chat</button>
-    <button id="active-tab" class="active" type="button" role="tab" aria-selected="true" aria-controls="telegram-tasks">Tasks <span id="task-count"></span></button>
+  <nav role="tablist" aria-label="Telegram">
+    <button id="browse-tab" class="active" type="button" role="tab" aria-selected="true" aria-controls="telegram-browse">Chats</button>
+    <button id="active-tab" type="button" role="tab" aria-selected="false" aria-controls="telegram-tasks" tabindex="-1">Tasks <span id="task-count"></span></button>
     <button id="completed-tab" type="button" role="tab" aria-selected="false" aria-controls="completed-downloads" tabindex="-1">History</button>
-    <button id="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="telegram-settings" tabindex="-1">Settings</button>
-    <button id="downloads-tab" type="button" role="tab" aria-selected="false" aria-controls="telegram-downloads" tabindex="-1">Add downloads</button>
+    <button id="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="telegram-settings" tabindex="-1">Preferences <span id="settings-dirty" class="unsaved-mark" hidden>Unsaved</span></button>
   </nav>
-  <div id="telegram-browse" role="tabpanel" aria-labelledby="browse-tab" tabindex="0" hidden>
-    <p class="hint">Preview photos and videos without starting downloads or changing scan positions. Individual downloads use your media preferences.</p>
-    <form id="browse-form" class="actions toolbar">
-      <div class="field"><label for="browse-chat">Chat</label><select id="browse-chat"><option value="">Other chat…</option></select></div>
-      <div id="browse-custom-field" class="field"><label for="browse-custom">Username or chat ID</label><input id="browse-custom" placeholder="@channel or -1001234567890" autocomplete="off" spellcheck="false" maxlength="512"></div>
-      <button id="btn-browse" class="primary" type="submit" disabled>Browse</button>
-    </form>
-    <p id="browse-login-note" class="empty">Connect Telegram above to browse chats.</p>
-    <div id="browse-banner" role="status" aria-live="polite" hidden></div>
-    <div class="actions toolbar"><span id="browse-note" class="muted" role="status">Choose a chat to preview its media.</span><div class="actions">
-      <button id="browse-prev" type="button" disabled>Previous</button><span id="browse-page" class="muted">Page 1</span><button id="browse-next" type="button" disabled>Next</button>
-    </div></div>
-    <div id="browse-grid" class="grid"></div>
+  <div id="telegram-browse" class="active" role="tabpanel" aria-labelledby="browse-tab" tabindex="0">
+    <section id="login-panel" class="login-panel" aria-labelledby="login-heading" hidden>
+      <h2 id="login-heading">Connect Telegram</h2>
+      <ol id="login-steps" class="login-steps" aria-label="Login steps">
+        <li data-step="credentials">API access</li><li data-step="phone">Phone</li><li data-step="code">Code</li><li data-step="password">Password, if enabled</li>
+      </ol>
+      <p id="login-message" role="status" aria-live="polite">Connecting to Telegram…</p>
+      <form id="login-form" autocomplete="off">
+        <div id="login-value-field" class="login-field" hidden>
+          <label id="login-value-label" for="login-value">Value</label>
+          <input id="login-value" name="login_value" maxlength="1024" spellcheck="false">
+        </div>
+        <div id="login-hash-field" class="login-field" hidden>
+          <label for="login-hash">API hash</label>
+          <input id="login-hash" name="api_hash" type="password" autocomplete="off" maxlength="32" spellcheck="false">
+        </div>
+        <p id="login-help" class="hint" hidden>Use the API ID and API hash from your Telegram application. They are saved locally so you only need to enter them once.</p>
+        <p id="login-error" class="request-status is-error" role="alert"></p>
+        <div class="actions"><button id="login-submit" class="primary-button" type="submit" disabled>Continue</button>
+        <button id="login-reset" class="secondary-button" type="button" hidden>Change API credentials</button></div>
+      </form>
+    </section>
+
+    <div id="chat-layout" class="chat-layout" data-view="list">
+      <aside class="chat-sidebar" aria-label="Chats">
+        <form id="download-form" class="add-form">
+          <label for="chat-link">Add from Telegram</label>
+          <input id="chat-link" name="chat_link" type="text" inputmode="url" autocomplete="off" spellcheck="false" maxlength="512" placeholder="Link, @username or chat ID" aria-describedby="link-hint request-status">
+          <div class="add-actions">
+            <button type="submit" value="preview" disabled>Preview</button>
+            <button type="submit" value="once" disabled>Download once</button>
+            <button type="submit" value="subscribe" disabled>Subscribe</button>
+          </div>
+          <p id="link-hint" class="hint"></p>
+          <p id="request-status" class="request-status" role="status" aria-live="polite"></p>
+        </form>
+        <h2 class="chat-list-heading">Subscribed <span id="chat-list-count" class="muted"></span></h2>
+        <input id="chat-list-search" type="search" placeholder="Find a chat" aria-label="Find a chat" autocomplete="off" aria-controls="chat-list" hidden>
+        <ul id="chat-list" class="chat-list"></ul>
+        <p id="chat-list-empty" class="hint">Loading subscriptions…</p>
+      </aside>
+
+      <section class="chat-detail" aria-labelledby="chat-name">
+        <button id="btn-chat-back" class="chat-back" type="button"><span aria-hidden="true">‹</span> All chats</button>
+        <header class="chat-heading">
+          <div class="chat-title">
+            <h2 id="chat-name" tabindex="-1">Choose a chat</h2>
+            <p id="chat-meta" class="muted">Preview its photos and videos before downloading.</p>
+          </div>
+          <div class="chat-actions">
+            <span id="chat-unsaved" class="unsaved-mark" hidden></span>
+            <button id="btn-edit-subscription" type="button" hidden>Edit subscription</button>
+            <button id="btn-subscribe" type="button" hidden>Subscribe</button>
+            <button id="btn-browse-refresh" type="button" disabled>Refresh</button>
+          </div>
+        </header>
+        <p id="browse-paused" class="chat-notice" hidden><span>Telegram is paused, so new downloads are unavailable.</span><button id="btn-browse-resume" class="tiny" type="button">Resume Telegram</button></p>
+        <p id="browse-queue" class="chat-notice" hidden><span id="browse-queue-text" role="status"></span><button id="btn-view-tasks" class="tiny" type="button">View tasks</button></p>
+        <div id="browse-banner" class="chat-notice" hidden><span id="browse-message" role="status" aria-live="polite"></span><button id="btn-browse-retry" class="tiny" type="button" hidden>Try again</button></div>
+        <div id="browse-grid" class="grid"></div>
+        <nav id="browse-pagination" class="actions pagination" aria-label="Chat pages" hidden>
+          <button id="browse-prev" type="button" disabled>Newer</button><span id="browse-page" class="muted">Page 1</span><button id="browse-next" type="button" disabled>Older</button>
+        </nav>
+      </section>
+    </div>
   </div>
-  <div id="telegram-tasks" class="active" role="tabpanel" aria-labelledby="active-tab" tabindex="0">
-    <div class="actions toolbar"><button id="btn-pause" disabled>Pause all</button><button id="btn-resume" disabled>Resume all</button><button id="btn-cancel" class="danger" disabled title="Delete partial files and retry data, then pause Telegram">Cancel all</button></div><div id="tasks-banner" role="status"></div>
+  <div id="telegram-tasks" role="tabpanel" aria-labelledby="active-tab" tabindex="0" hidden>
+    <div class="actions toolbar"><button id="btn-pause" type="button" disabled title="Pause scans, queued requests and every active download">Pause Telegram</button><button id="btn-resume" type="button" disabled>Resume Telegram</button><button id="btn-cancel" type="button" class="danger" disabled title="Delete partial files and retry data, then pause Telegram">Cancel all</button></div>
     <div class="table-scroll" tabindex="0" role="region" aria-label="Download records"><table class="task-table" data-resizable="telegram-tasks">
       <colgroup>
         <col>
@@ -69,32 +99,6 @@
       <tbody id="tasks-body"></tbody>
     </table></div>
     <div class="empty" id="tasks-empty">No tasks. Completed downloads appear in History.</div>
-  </div>
-  <div id="telegram-downloads" role="tabpanel" aria-labelledby="downloads-tab" tabindex="0" hidden>
-  <p id="download-login-note" class="empty">Connect Telegram above to add downloads.</p>
-  <form id="download-form" class="download-form" hidden>
-    <label for="chat-link">Add downloads</label>
-    <div class="form-row">
-      <input
-        id="chat-link"
-        name="chat_link"
-        type="text"
-        inputmode="url"
-        autocomplete="off"
-        spellcheck="false"
-        placeholder="Paste a Telegram message or chat link"
-        aria-describedby="link-hint request-status"
-        required
-      >
-      <div class="form-actions">
-        <button class="primary-button" type="submit" name="action" value="once">Download once</button>
-        <button class="secondary-button" type="submit" name="action" value="subscribe">Subscribe</button>
-      </div>
-    </div>
-    <p id="link-hint" class="hint">Download a single message, or subscribe to a chat for new media.</p>
-    <p id="request-status" class="request-status" role="status" aria-live="polite">Ready for a message or chat link</p>
-  </form>
-
   </div>
   <div id="completed-downloads" role="tabpanel" aria-labelledby="completed-tab" tabindex="0" hidden>
     <div class="actions toolbar">
@@ -114,11 +118,12 @@
     {{history_pagination}}
   </div>
   <div id="telegram-settings" role="tabpanel" aria-labelledby="settings-tab" tabindex="0" hidden>
-    <div class="settings-heading"><h2>Telegram preferences</h2><p>Changes apply at the next scan. Manage storage and schedules in <a href="/settings/">shared settings</a>.</p></div>
+    <button id="btn-back-chat" class="chat-return" type="button" hidden></button>
+    <div class="settings-heading"><h2>Telegram preferences</h2><p>Changes apply at the next scan. Manage storage and schedules in <a href="/settings/#telegram-schedule">shared settings</a>.</p></div>
     <form id="settings-form">
       <fieldset id="settings-fields" disabled>
         <div class="settings-grid">
-          <section class="settings-card subscribed-chats"><div class="settings-list-heading"><h3>Subscribed chats <span id="subscription-count" class="tag">0</span></h3><button id="btn-add-chat" type="button">Add chat</button></div><p class="settings-description">Search your subscriptions or open a chat to edit its filter and scan position. Changes take effect after saving.</p>
+          <section class="settings-card subscribed-chats"><div class="settings-list-heading"><h3>Subscribed chats <span id="subscription-count" class="tag">0</span></h3><button id="btn-add-chat" type="button">Add chat</button></div><p class="settings-description">Search your subscriptions or open a chat to edit its filter and scan position. Subscriptions are saved together with the preferences below.</p>
             <div class="settings-list-search"><label for="chat-search">Find a subscription</label><input id="chat-search" type="search" placeholder="Search by channel name, username, ID or filter" autocomplete="off" aria-controls="subscribed-chats"><span id="chat-search-count" class="hint" role="status"></span></div>
             <div id="subscribed-chats" class="settings-list"></div>
             <p id="no-subscriptions" class="empty">No subscriptions yet. Add a chat to start saving its media.</p>
@@ -157,6 +162,5 @@
       <div id="settings-error" class="banner err" role="alert" hidden></div>
       <div class="settings-savebar"><span id="save-note" class="muted" role="status">Loading settings…</span><div class="settings-save-actions"><button id="btn-discard" type="button" disabled>Discard changes</button><button id="btn-save" class="primary" type="submit" disabled>Save settings</button></div></div>
     </form>
-    {{log_panel}}
   </div>
 </section>

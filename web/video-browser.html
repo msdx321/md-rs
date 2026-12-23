@@ -1,0 +1,43 @@
+<div id="link-layout" class="chat-layout" data-view="list">
+  <aside class="chat-sidebar" aria-label="Saved links">
+    <div class="link-heading">
+      <h2 class="chat-list-heading">Saved links <span class="tag" id="link-count"></span></h2>
+      <button type="button" class="tiny" id="add-listing" disabled>+ Add link</button>
+    </div>
+    <input id="link-search" type="search" placeholder="Find a link" aria-label="Find a link" aria-controls="link-list" hidden>
+    <ul class="chat-list" id="link-list"></ul>
+    <p id="link-empty" class="hint" role="status">Loading links…</p>
+  </aside>
+  <section class="chat-detail" aria-labelledby="link-title">
+    <button class="chat-back" id="all-links" type="button">‹ All links</button>
+    <header class="chat-heading">
+      <div class="chat-title">
+        <h2 id="link-title" tabindex="-1">Choose a link</h2>
+        <p id="link-meta" class="muted"></p>
+      </div>
+      <div class="chat-actions">
+        <button id="edit-listing" disabled>Edit link</button>
+        <button id="btn-refresh" disabled>Refresh</button>
+      </div>
+    </header>
+    <div class="listing-options">
+      <span class="muted" id="popular-note" role="status"></span>
+      <label for="popular-sort" class="popular-sort-control" hidden>Sort by
+        <select id="popular-sort">
+          <option value="configured">Saved sort</option>
+          <option value="">Site default</option>
+          <option value="today_views">Daily views</option>
+          <option value="weekly_views">Weekly views</option>
+          <option value="monthly_views">Monthly views</option>
+        </select>
+      </label>
+    </div>
+    <div id="popular-banner" role="status"></div>
+    <div class="grid" id="popular-grid"></div>
+    <div class="actions pagination" id="listing-pagination" hidden>
+      <button id="btn-prev" disabled>‹ Previous</button>
+      <span class="muted">Page <b id="page-num">1</b></span>
+      <button id="btn-next" disabled>Next ›</button>
+    </div>
+  </section>
+</div>

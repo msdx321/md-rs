@@ -4,6 +4,7 @@ import { bindSettingPresets, presets } from './settings-presets.js';
 
 // ── tabs ──────────────────────────────────────────────────────────────────
 bindTabs(document.querySelectorAll('[role="tab"]'), (tab) => {
+  if (tab.dataset.tab === 'popular') linkBrowser.activate();
   if (tab.dataset.tab === 'history') loadHistory();
   if (tab.dataset.tab === 'tasks') loadTasks();
 });
@@ -20,7 +21,6 @@ function renderStatus(s) {
   $('pill-access').textContent = s.access_configured
     ? 'Cookie configured'
     : 'Guest access';
-  $('pill-access').className = 'pill ' + (s.access_configured ? 'ok' : '');
   const sched = s.scheduler;
   $('pill-sched').textContent = sched.running ? 'Job running'
     : sched.enabled ? 'Next run: ' + dateTime(sched.next_run_at) : 'Schedule disabled';
@@ -53,79 +53,36 @@ async function loadStatus() {
 }
 
 // ── listing ───────────────────────────────────────────────────────────────
-let page = 1;
-let popularRequest;
-async function loadPopular(requestedPage = page) {
-  popularRequest?.abort();
-  const request = new AbortController();
-  popularRequest = request;
-  $('btn-prev').disabled = true;
-  $('btn-next').disabled = true;
-  $('popular-note').textContent = '';
-  $('popular-banner').innerHTML = '<div class="banner warn">Loading listing…</div>';
-  $('popular-grid').innerHTML = '';
-  try {
-    const query = new URLSearchParams({ page: requestedPage, link: $('popular-link').value || 0 });
-    const data = await api('/p91/api/videos?' + query, { signal: request.signal });
-    if (popularRequest !== request) return;
-    page = data.page;
-    $('popular-banner').innerHTML = '';
-    $('page-num').textContent = data.page;
-    $('popular-note').textContent = `${data.videos.length} videos on this page${data.title_filter_active ? ' · name filter active' : ''}`;
-    $('popular-grid').innerHTML = data.videos.map((v, i) => `
-      <div class="card">
-        ${v.image_url
-          ? `<img alt="" class="thumb" src="${esc(v.image_url)}" referrerpolicy="no-referrer" loading="lazy" onerror="this.style.visibility='hidden'">`
-          : '<div class="thumb"></div>'}
-        <div class="body">
-          <div class="title" title="${esc(v.title)}">
-            <span class="rank">#${(data.page - 1) * data.per_page + (v.rank ?? i + 1)}</span> ${esc(v.title)}
-          </div>
-          <div class="row">
-            <span class="muted">${v.hd ? '<span class="tag">HD</span> ' : ''}${v.original ? '<span class="tag">91</span> ' : ''}${v.duration_secs ? Math.round(v.duration_secs / 60) + ' min' : ''}</span>
-            <button class="tiny" data-id="${esc(v.id)}" data-url="${esc(v.url)}"
-                    data-title="${esc(v.title)}" data-rank="${v.rank ?? ''}"
-                    data-vid="${esc(v.vid ?? '')}"
-                    ${v.downloaded || v.in_progress ? 'disabled' : ''}>
-              ${v.downloaded ? 'Downloaded' : v.in_progress ? 'Downloading' : 'Download'}
-            </button>
-          </div>
+function renderCards(data) {
+  return data.videos.map((v, i) => `
+    <div class="card">
+      ${v.image_url
+        ? `<img alt="" class="thumb" src="${esc(v.image_url)}" referrerpolicy="no-referrer" loading="lazy" onerror="this.style.visibility='hidden'">`
+        : '<div class="thumb"></div>'}
+      <div class="body">
+        <div class="title" title="${esc(v.title)}">
+          <span class="rank">#${(data.page - 1) * data.per_page + (v.rank ?? i + 1)}</span> ${esc(v.title)}
         </div>
-      </div>`).join('') || '<div class="empty">No videos found on this page.</div>';
-  } catch (e) {
-    if (popularRequest === request && e.name !== 'AbortError') $('popular-banner').innerHTML = `<div class="banner err">${esc(e.message)}</div>`;
-  } finally {
-    if (popularRequest === request) {
-      $('btn-prev').disabled = page <= 1;
-      $('btn-next').disabled = false;
-    }
-  }
-}
-
-$('popular-grid').addEventListener('click', (event) => {
-  const button = event.target.closest('button[data-id]');
-  if (button) runAction(button, () => download(button.dataset));
-});
-
-async function download(ds) {
-  try {
-    const r = await mutateTasks(() => api('/p91/api/download', {
-      method: 'POST',
-      body: JSON.stringify({
-        id: ds.id,
-        url: ds.url,
-        title: ds.title,
-        rank: ds.rank ? Number(ds.rank) : null,
-        vid: ds.vid || null,
-      }),
-    }));
-    toast(r.status === 'started' ? 'Download queued' : 'Already ' + r.status.replace('_', ' '), 'ok');
-    document.querySelector('nav button[data-tab="tasks"]').click();
-  } catch (e) { toast(e.message, 'err'); }
+        <div class="row">
+          <span class="muted">${v.hd ? '<span class="tag">HD</span> ' : ''}${v.original ? '<span class="tag">91</span> ' : ''}${v.duration_secs ? Math.round(v.duration_secs / 60) + ' min' : ''}</span>
+          <button class="tiny" data-id="${esc(v.id)}" data-url="${esc(v.url)}"
+                  data-title="${esc(v.title)}" data-rank="${v.rank ?? ''}"
+                  data-vid="${esc(v.vid ?? '')}"
+                  ${v.downloaded || v.in_progress ? 'disabled' : ''}>
+            ${v.downloaded ? 'Downloaded' : v.in_progress ? 'Downloading' : 'Download'}
+          </button>
+        </div>
+      </div>
+    </div>`).join('');
 }
 
 // ── tasks and history ─────────────────────────────────────────────────────
-const { loadTasks, loadHistory, receiveTask, mutateTasks } = createVideoLibrary({
+const { loadTasks, loadHistory, receiveTask, mutateTasks, linkBrowser } = createVideoLibrary({
+  renderCards,
+  updateLinkButtons,
+  describe(link) {
+    return { meta: `${link.daily_quota} per run` };
+  },
   apiBase: '/p91/api',
   loadStatus,
   progress: (t) => t.state === 'completed' ? 100
@@ -239,12 +196,6 @@ $('settings-form').addEventListener('invalid', (event) => {
     row.open = true;
   }
 }, true);
-function populatePopularLinks(cfg) {
-  const selected = $('popular-link').value;
-  $('popular-link').innerHTML = configuredLinks(cfg).map((link, index) =>
-    `<option value="${index}">${esc(link.url)} · ${link.daily_quota}/run</option>`).join('');
-  if ([...$('popular-link').options].some((option) => option.value === selected)) $('popular-link').value = selected;
-}
 $('btn-add-link').onclick = () => {
   $('ranking-search').value = '';
   const row = addLinkRow();
@@ -253,10 +204,11 @@ $('btn-add-link').onclick = () => {
   row.querySelector('input').focus();
   updateSettingsControls();
 };
-$('popular-link').onchange = () => loadPopular(1);
 function populateSettings(cfg) {
   $('ranking-links').innerHTML = '';
-  configuredLinks(cfg).forEach(addLinkRow);
+  configuredLinks(cfg).forEach((link, index) => {
+    addLinkRow(link).dataset.savedIndex = index;
+  });
   updateLinkButtons();
   for (const key of FIELDS) $(key).value = String(cfg[key] ?? '');
   syncPresets();
@@ -265,8 +217,7 @@ function populateSettings(cfg) {
 async function loadSettings() {
   savedSettings = await api('/p91/api/config');
   populateSettings(savedSettings);
-  populatePopularLinks(savedSettings);
-  loadPopular(1);
+  linkBrowser.update(configuredLinks(savedSettings), true);
   $('settings-fields').disabled = false;
 }
 async function saveSettings() {
@@ -277,12 +228,11 @@ async function saveSettings() {
   try {
     const previous = savedSettings;
     savedSettings = await api('/p91/api/config', { method: 'PUT', body: JSON.stringify(readSettings()) });
+    const reload = ['title_filter', 'title_filter_regex', 'site_base', 'hd_only', 'min_duration_secs'].some((key) => previous[key] !== savedSettings[key]);
+    linkBrowser.update(configuredLinks(savedSettings), reload);
     populateSettings(savedSettings);
     toast('Settings saved', 'ok');
     loadStatus();
-    populatePopularLinks(savedSettings);
-    if (['title_filter', 'title_filter_regex', 'site_base', 'hd_only', 'min_duration_secs'].some((key) => previous[key] !== savedSettings[key])
-      || JSON.stringify(configuredLinks(previous)) !== JSON.stringify(configuredLinks(savedSettings))) loadPopular(1);
   } catch (e) {
     $('settings-error').textContent = e.message;
     $('settings-error').hidden = false;
@@ -318,9 +268,6 @@ $('btn-resume').onclick = async () => {
   const r = await api('/p91/api/tasks/resume-all', { method: 'POST' });
   toast(`Resumed ${r.count} task(s)`, 'ok');
 };
-$('btn-refresh').onclick = () => loadPopular();
-$('btn-prev').onclick = () => { if (page > 1) loadPopular(page - 1); };
-$('btn-next').onclick = () => { loadPopular(page + 1); };
 $('settings-form').onsubmit = (event) => { event.preventDefault(); if (!settingsSaving && settingsChanged()) saveSettings(); };
 $('btn-check-access').onclick = async () => {
   if ($('btn-check-access').disabled) return;
@@ -341,7 +288,10 @@ $('btn-check-access').onclick = async () => {
 for (const id of ['btn-run', 'btn-pause', 'btn-cancel', 'btn-resume']) {
   const button = $(id);
   const action = button.onclick;
-  button.onclick = () => runAction(button, () => mutateTasks(action));
+  button.onclick = () => {
+    if (id === 'btn-cancel' && !confirm('Cancel all downloads for this source and remove partial files?')) return;
+    runAction(button, () => mutateTasks(action));
+  };
 }
 
 // Live snapshots cover startup and reconnects; poll only if the stream is down.
@@ -356,6 +306,7 @@ es.addEventListener('open', reconcileLibrary);
 es.addEventListener('resync', reconcileLibrary);
 
 loadSettings().catch((e) => {
+  $('link-empty').textContent = 'Could not load links. Reload the page to try again.';
   toast('Could not load settings: ' + e.message, 'err');
   $('btn-save').disabled = true;
   $('save-note').textContent = 'Could not load settings. Reload to try again.';

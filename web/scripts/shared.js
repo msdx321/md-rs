@@ -78,6 +78,18 @@ export async function api(path, options = {}) {
 
 export function bindTabs(elements, onSelect = () => {}) {
   const tabs = [...elements];
+  document.querySelector('.topbar').append(document.querySelector('.control-panel'));
+  $('history-body').closest('[role="tabpanel"]').prepend(document.querySelector('.stats-grid'));
+  const sections = {tasks: $('tasks-tab') || $('active-tab'), history: $('history-tab') || $('completed-tab'), preferences: $('settings-tab')};
+  // Run after the module has initialized its task and history controllers.
+  function selectFromHash() {
+    const section = location.hash.slice(1);
+    const target = Object.hasOwn(sections, section) ? sections[section] : tabs[0];
+    if (target.getAttribute('aria-selected') !== 'true') target.click();
+  }
+  window.addEventListener('hashchange', selectFromHash);
+  queueMicrotask(selectFromHash);
+
   function select(selected) {
     tabs.forEach((tab) => {
       const active = tab === selected;
@@ -88,6 +100,9 @@ export function bindTabs(elements, onSelect = () => {}) {
       panel.hidden = !active;
       panel.classList.toggle('active', active);
     });
+    const section = Object.keys(sections).find(key => sections[key] === selected);
+    const hash = section || (selected.id === 'browse-tab' ? 'browse' : '');
+    history.replaceState(null, '', location.pathname + location.search + (hash ? '#' + hash : ''));
     onSelect(selected);
   }
   tabs.forEach((tab, index) => {
@@ -111,9 +126,12 @@ export function connectEvents(path, handlers = {}, connection = $('connection'))
   const listeners = new EventTarget();
   const names = new Set(['open', 'error', ...Object.keys(handlers)]);
   let stream;
+  let lastLive;
   function showConnection() {
     const live = navigator.onLine && stream?.readyState === EventSource.OPEN;
+    if (live) lastLive = Date.now();
     connection.textContent = document.hidden ? 'Paused' : live ? 'Live' : navigator.onLine ? 'Reconnecting' : 'Offline';
+    if (!live && !document.hidden && lastLive) connection.textContent += ' · Last live ' + new Date(lastLive).toLocaleTimeString();
     connection.className = 'pill ' + (document.hidden ? '' : live ? 'ok' : 'err');
   }
   function forward(event) {
@@ -234,6 +252,16 @@ export function bindHistoryPagination(render) {
   const next = $('history-next');
   const size = $('history-page-size');
   const status = $('history-page-status');
+  const search = document.createElement('input');
+  search.type = 'search';
+  search.placeholder = 'Search history';
+  search.setAttribute('aria-label', 'Search history');
+  const filter = document.createElement('select');
+  filter.setAttribute('aria-label', 'Filter by status');
+  filter.add(new Option('All statuses', ''));
+  $('btn-reload-history').before(search, filter);
+  const dayFormat = new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium' });
+  let all = [];
   let items = [];
   let page = 1;
   let disabled = false;
@@ -243,28 +271,61 @@ export function bindHistoryPagination(render) {
   function controls() {
     previous.disabled = disabled || page <= 1;
     next.disabled = disabled || page >= pages();
-    size.disabled = disabled;
+    size.disabled = search.disabled = filter.disabled = disabled;
   }
   function show() {
     page = Math.min(page, pages());
     const start = (page - 1) * pageSize();
     status.textContent = items.length
       ? `${start + 1}–${Math.min(start + pageSize(), items.length)} of ${items.length} · Page ${page} of ${pages()}`
-      : 'No entries';
+      : all.length ? 'No matching downloads' : 'No entries';
     controls();
     const visible = items.slice(start, start + pageSize());
     // Progress snapshots often repeat the same history. Compare only this page.
     const signature = JSON.stringify(visible);
     if (signature !== renderedPage) {
+      document.querySelectorAll('.history-day').forEach(row => row.remove());
       render(visible);
+      let day;
+      const rows = [...$('history-body').rows];
+      visible.forEach((item, index) => {
+        const date = new Date(item.finished_at ?? item.completed_at);
+        const title = Number.isFinite(date.getTime()) ? dayFormat.format(date) : 'Unknown date';
+        if (title === day) return;
+        day = title;
+        const row = document.createElement('tr');
+        row.className = 'history-day';
+        const header = document.createElement('th');
+        header.colSpan = rows[index].cells.length;
+        header.textContent = day;
+        row.append(header);
+        rows[index].before(row);
+      });
       renderedPage = signature;
     }
   }
+  function applyFilters() {
+    const query = search.value.trim().toLowerCase();
+    items = all.filter(item => (!filter.value || item.status === filter.value)
+      && (!query || [item.title, item.file_name, item.url, item.path, item.msg_id]
+        .some(value => value != null && String(value).toLowerCase().includes(query))));
+    show();
+  }
+  search.oninput = filter.onchange = () => { page = 1; applyFilters(); };
   previous.addEventListener('click', () => { if (page > 1) { page--; show(); } });
   next.addEventListener('click', () => { if (page < pages()) { page++; show(); } });
   size.addEventListener('change', () => { page = 1; show(); });
   return {
-    update(records) { items = records; show(); },
+    update(records) {
+      all = records;
+      const selected = filter.value;
+      const states = new Set(all.map(item => item.status).filter(Boolean));
+      filter.options.length = 1;
+      for (const state of states) filter.add(new Option(label(state), state));
+      filter.value = states.has(selected) ? selected : '';
+      filter.hidden = states.size < 2;
+      applyFilters();
+    },
     setDisabled(value) { disabled = value; controls(); },
   };
 }

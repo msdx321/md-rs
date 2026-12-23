@@ -4,32 +4,18 @@
   <div class="stat"><span>In progress</span><strong id="stat-active">—</strong></div>
 </div>
 <div class="control-panel">
-  <div class="control-copy"><h2>Scheduled downloads</h2><p>Download from your configured sources. Already saved videos are skipped.</p>
-    <div class="status-row"><span class="pill" id="pill-access" role="status">Checking access</span><span class="pill" id="pill-sched" role="status">Checking schedule</span></div>
-  </div>
+  <div class="status-row"><span class="pill" id="pill-access" role="status">Checking access</span><span class="pill" id="pill-sched" role="status">Checking schedule</span></div>
   <button class="primary" id="btn-run">Run now</button>
 </div>
 <div class="panel">
 <nav role="tablist" aria-label="Media library">
-  <button id="popular-tab" data-tab="popular" class="active" role="tab" aria-selected="true" aria-controls="tab-popular">Listing</button>
+  <button id="popular-tab" data-tab="popular" class="active" role="tab" aria-selected="true" aria-controls="tab-popular">Links</button>
   <button id="tasks-tab" data-tab="tasks" role="tab" aria-selected="false" aria-controls="tab-tasks" tabindex="-1">Tasks <span id="task-count"></span></button>
   <button id="history-tab" data-tab="history" role="tab" aria-selected="false" aria-controls="tab-history" tabindex="-1">History</button>
-  <button id="settings-tab" data-tab="settings" role="tab" aria-selected="false" aria-controls="tab-settings" tabindex="-1">Settings</button>
+  <button id="settings-tab" data-tab="settings" role="tab" aria-selected="false" aria-controls="tab-settings" tabindex="-1">Preferences</button>
 </nav>
   <section id="tab-popular" role="tabpanel" aria-labelledby="popular-tab" tabindex="0" class="active">
-    <div class="actions toolbar">
-      <label for="popular-link">Listing link</label>
-      <select id="popular-link" aria-label="Listing link"></select>
-      <button id="btn-refresh">Refresh listing</button>
-      <span class="muted" id="popular-note"></span>
-    </div>
-    <div id="popular-banner"></div>
-    <div class="grid" id="popular-grid"><div class="empty">Loading videos…</div></div>
-    <div class="actions pagination">
-      <button id="btn-prev" disabled>‹ Previous</button>
-      <span class="muted">Page <b id="page-num">1</b></span>
-      <button id="btn-next" disabled>Next ›</button>
-    </div>
+    {{video_browser}}
   </section>
 
   <section id="tab-tasks" role="tabpanel" aria-labelledby="tasks-tab" tabindex="0">
@@ -54,8 +40,9 @@
   </section>
 
   <section id="tab-settings" role="tabpanel" aria-labelledby="settings-tab" tabindex="0">
+    <button type="button" id="return-to-links" class="chat-return" hidden>‹ Back to links</button>
     <div id="settings-banner"></div>
-    <div class="settings-heading"><h2>Pornhub preferences</h2><p>Sign in for personalised recommendations, then choose what to save. Manage timing in <a href="/settings/">shared settings</a>.</p></div>
+    <div class="settings-heading"><h2>Pornhub preferences</h2><p>Sign in for personalised recommendations, then choose what to save. Manage timing in <a href="/settings/#pornhub-schedule">shared settings</a>.</p></div>
     <form id="settings-form">
     <fieldset id="settings-fields" disabled>
     <div class="settings-grid">
@@ -148,6 +135,6 @@
       <div class="settings-save-actions"><button type="button" id="btn-discard" disabled>Discard changes</button><button type="submit" class="primary" id="btn-save" disabled>Save settings</button></div>
     </div>
     </form>
-    {{log_panel}}
+
   </section>
 </div>

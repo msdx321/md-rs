@@ -19,6 +19,11 @@ function visibility() {
   for (const name of modules) {
     const daily = $(`${name}-mode`).value === 'daily';
     const enabled = $(`${name}-enabled`).value === 'true';
+    const seconds = Number($(`${name}-interval_secs`).value);
+    const interval = seconds % 3600 === 0 ? seconds / 3600 + ' h'
+      : seconds % 60 === 0 ? seconds / 60 + ' min' : seconds + ' s';
+    const timing = daily ? 'Daily at ' + $(`${name}-daily_time`).value : 'Every ' + interval;
+    $(`${name}-summary`).textContent = enabled ? timing : 'Off';
     for (const key of ['mode', 'daily_time', 'interval_secs', 'run_on_start']) {
       const input = $(`${name}-${key}`);
       const inactive = key === 'daily_time' ? !daily : key === 'interval_secs' ? daily : false;
@@ -27,6 +32,32 @@ function visibility() {
     }
   }
 }
+function openSection() {
+  const section = $(location.hash.slice(1) || 'storage');
+  if (!section || !$('common-fields').contains(section)) return;
+  if (section.tagName === 'DETAILS') section.open = true;
+  if (location.hash) section.scrollIntoView();
+  highlightSection();
+}
+window.addEventListener('hashchange', openSection);
+const links = [...document.querySelectorAll('.settings-nav a')];
+const viewport = document.querySelector('.viewport');
+function highlightSection() {
+  const top = viewport.getBoundingClientRect().top + 48;
+  const last = viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 1;
+  const target = $(location.hash.slice(1));
+  const visible = target && target.getBoundingClientRect().bottom > top;
+  const active = last && visible
+    ? links.find(link => link.hash === (target.matches('[data-schedule]') ? '#schedules' : location.hash))
+    : last ? links.at(-1) : links.findLast(link => $(link.hash.slice(1)).getBoundingClientRect().top <= top);
+  for (const link of links) {
+    if (link === (active || links[0])) link.setAttribute('aria-current', 'location');
+    else link.removeAttribute('aria-current');
+  }
+}
+viewport.addEventListener('scroll', scheduleRender(highlightSection));
+highlightSection();
+
 function read() {
   const config = structuredClone(current);
   for (const key of paths) config[key] = $(key).value.trim();
@@ -100,6 +131,7 @@ $('common-settings').addEventListener('submit', async event => {
 window.addEventListener('beforeunload', event => { if (changed()) event.preventDefault(); });
 api('/api/config').then(config => {
   render(config);
+  openSection();
   $('common-fields').disabled = false;
 }).catch(error => {
   $('settings-result').textContent = error.message;

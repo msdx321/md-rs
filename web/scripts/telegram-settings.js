@@ -29,10 +29,16 @@ let saved = null;
 let saving = false;
 let chatSequence = 0;
 let originalChats = [];
+// The latest subscriptions on the server, or null until they load.
+let serverChats = null;
+let refreshRequest = 0;
+let refreshPending = false;
 let channelNames = {};
-function channelName(chatId) {
+export const chatKey = (chatId) => chatId.trim().replace(/^@/, '').toLowerCase();
+export const subscriptions = () => serverChats;
+export function channelName(chatId) {
   const id = chatId.trim();
-  const key = id.replace(/^@/, '').toLowerCase();
+  const key = chatKey(id);
   return (Object.hasOwn(channelNames, id) && channelNames[id])
     || (Object.hasOwn(channelNames, key) && channelNames[key])
     || id;
@@ -61,13 +67,16 @@ window.addEventListener('telegram:channel-names', (event) => {
   channelNames = event.detail || {};
   for (const row of $('subscribed-chats').children) updateChatSummary(row);
   updateChatEmpty();
+  notify();
 });
 $('chat-search').addEventListener('input', queueChatSearch);
 $('chat-search').addEventListener('keydown', (event) => {
   if (event.key === 'Enter') event.preventDefault();
 });
-function addChat(chat = { chat_id: '', download_filter: null }) {
+// `savedId` ties a row to its stored subscription even while its ID is edited.
+function addChat(chat = { chat_id: '', download_filter: null }, savedId = '') {
   const row = document.createElement('details');
+  row.dataset.savedId = savedId;
   row.className = 'subscription-row settings-item';
   const id = ++chatSequence;
   row.innerHTML = `<summary><span class="settings-item-icon" aria-hidden="true">#</span><span class="settings-item-summary"><strong data-chat-name></strong><span data-chat-preview></span></span><span class="settings-item-edit">Edit</span></summary>
@@ -100,14 +109,97 @@ $('btn-add-chat').addEventListener('click', () => {
   row.querySelector('input').focus();
   update();
 });
+const chatRows = () => [...$('subscribed-chats').children];
+function chatValue(row) {
+  const cursor = row.querySelector('[data-chat-cursor]').value;
+  return {
+    chat_id: row.querySelector('[data-chat-id]').value.trim(),
+    download_filter: row.querySelector('[data-chat-filter]').value.trim() || null,
+    last_read_message_id: cursor === '' ? null : Number(cursor),
+  };
+}
+function findRow(chatId) {
+  const key = chatKey(chatId);
+  return chatRows().find(row => chatKey(row.dataset.savedId) === key)
+    || chatRows().find(row => chatKey(chatValue(row).chat_id) === key);
+}
+const savedChat = (chatId) => saved === null ? undefined
+  : JSON.parse(saved).chat.find(chat => chatKey(chat.chat_id) === chatKey(chatId));
+
+// How the form differs from what is stored: 'added', 'edited', 'removed' or ''.
+export function subscriptionState(chatId) {
+  const row = findRow(chatId);
+  const stored = savedChat(chatId);
+  if (!stored) return row ? 'added' : '';
+  if (!row) return 'removed';
+  return JSON.stringify(chatValue(row)) === JSON.stringify(stored) ? '' : 'edited';
+}
+
+// Open a subscription for editing, starting an unsaved one if there is none.
+export function openSubscription(chatId) {
+  $('chat-search').value = '';
+  let row = findRow(chatId);
+  if (!row && savedChat(chatId)) {
+    // Its removal is waiting to be saved. Show the save bar instead of undoing it.
+    $('chat-search').focus({ preventScroll: true });
+    note.scrollIntoView({ block: 'center' });
+    return;
+  }
+  if (!row) {
+    row = addChat({ chat_id: chatId, download_filter: null });
+    update();
+  }
+  updateChatEmpty();
+  row.open = true;
+  row.scrollIntoView({ block: 'center' });
+  row.querySelector('[data-chat-filter]').focus({ preventScroll: true });
+}
+
+// Pick up subscriptions added outside this form without losing unsaved edits.
+// Resolves to the subscriptions that were not known before.
+export async function refreshSubscriptions() {
+  refreshPending = true;
+  if (saving || saved === null) return [];
+  const request = ++refreshRequest;
+  const config = await api('/telegram/api/config');
+  if (request !== refreshRequest) return [];
+  refreshPending = false;
+  serverChats = config.chat;
+  const known = originalChats.length;
+  const identity = (chats) => JSON.stringify(chats.map(chat => [chat.chat_id, chat.download_filter ?? null]));
+  if (identity(config.chat.slice(0, known)) !== identity(originalChats)) {
+    // Existing subscriptions changed elsewhere. A dirty form keeps its baseline,
+    // so the server rejects a conflicting save instead of overwriting them.
+    if (isDirty()) notify(); else show(config);
+    return [];
+  }
+  const added = config.chat.slice(known);
+  if (added.length) {
+    const baseline = JSON.parse(saved);
+    for (const chat of added) {
+      const row = findRow(chat.chat_id);
+      if (row) row.dataset.savedId = chat.chat_id;
+      else addChat(chat, chat.chat_id);
+      baseline.chat.push({
+        chat_id: chat.chat_id,
+        download_filter: chat.download_filter || null,
+        last_read_message_id: chat.last_read_message_id ?? null,
+      });
+    }
+    originalChats.push(...structuredClone(added));
+    saved = JSON.stringify(baseline);
+    updateChatEmpty();
+  }
+  update();
+  return added;
+}
+const refreshInBackground = () => refreshSubscriptions().catch(() => { /* retried on the next connection */ });
+
+function notify() { window.dispatchEvent(new CustomEvent('telegram:subscriptions')); }
 const split = (value) => value.split(',').map((item) => item.trim()).filter(Boolean);
 
 function read() {
-  const config = { chat: [...$('subscribed-chats').children].map(row => ({
-    chat_id: row.querySelector('[data-chat-id]').value.trim(),
-    download_filter: row.querySelector('[data-chat-filter]').value.trim() || null,
-    last_read_message_id: row.querySelector('[data-chat-cursor]').value === '' ? null : Number(row.querySelector('[data-chat-cursor]').value),
-  })) };
+  const config = { chat: chatRows().map(chatValue) };
   for (const id of strings) config[id] = $(id).value;
   for (const id of numbers) config[id] = Number($(id).value);
   for (const id of lists) config[id] = split($(id).value);
@@ -117,9 +209,12 @@ function read() {
 }
 
 function show(config, resetBaseline = true) {
-  if (resetBaseline) originalChats = structuredClone(config.chat || []);
+  if (resetBaseline) {
+    originalChats = structuredClone(config.chat || []);
+    serverChats = structuredClone(originalChats);
+  }
   $('subscribed-chats').replaceChildren();
-  for (const chat of config.chat || []) addChat(chat);
+  for (const chat of config.chat || []) addChat(chat, chat.chat_id);
   updateChatEmpty();
   for (const id of [...strings, ...numbers]) $(id).value = config[id];
   for (const id of lists) $(id).value = config[id].join(', ');
@@ -140,12 +235,15 @@ form.addEventListener('invalid', (event) => {
   }
 }, true);
 
+const isDirty = () => saved !== null && JSON.stringify(read()) !== saved;
 function update() {
-  const dirty = saved !== null && JSON.stringify(read()) !== saved;
+  const dirty = isDirty();
   save.disabled = saving || !dirty;
   discard.disabled = saving || !dirty;
   note.classList.toggle('is-dirty', dirty);
   note.textContent = saving ? 'Saving…' : dirty ? 'Unsaved changes' : saved ? 'All changes saved' : 'Loading settings…';
+  $('settings-dirty').hidden = !dirty;
+  notify();
 }
 
 form.addEventListener('input', queueUpdate);
@@ -162,6 +260,8 @@ form.addEventListener('submit', async (event) => {
   if (JSON.stringify(config.chat) === JSON.stringify(previous)) delete config.chat;
   else config.original_chat = originalChats;
   saving = true;
+  // A refresh that started before this save would describe the older file.
+  refreshRequest++;
   fields.disabled = true;
   error.hidden = true;
   update();
@@ -174,16 +274,19 @@ form.addEventListener('submit', async (event) => {
     saving = false;
     fields.disabled = false;
     update();
+    if (refreshPending) refreshInBackground();
   }
 });
 window.addEventListener('beforeunload', (event) => {
-  if (saved !== null && JSON.stringify(read()) !== saved) event.preventDefault();
+  if (isDirty()) event.preventDefault();
 });
 api('/telegram/api/config').then((config) => {
   show(config);
   fields.disabled = false;
+  if (refreshPending) refreshInBackground();
 }).catch((reason) => {
   error.textContent = reason.message;
   error.hidden = false;
   note.textContent = 'Could not load settings. Reload to try again.';
+  $('chat-list-empty').textContent = 'Could not load subscriptions. Reload the page to try again.';
 });

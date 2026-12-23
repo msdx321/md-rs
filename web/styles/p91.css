@@ -1,6 +1,1 @@
-.ranking-links { grid-column: 1 / -1; }
-#popular-link { flex: 1; max-width: 600px; }
-#popular-note { flex-basis: 100%; font-size: 12px; }
-@media (max-width: 600px) {
-  #popular-link { flex-basis: 100%; }
-}
+.p91 .card .row > span { display: inline-flex; gap: 4px; align-items: center; }

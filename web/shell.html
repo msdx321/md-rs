@@ -7,24 +7,32 @@
   <title>{{title}}</title>
   <script src="/assets/theme.js"></script>
   <link rel="stylesheet" href="/assets/components.css">
+  <link rel="stylesheet" href="/assets/logs.css">
+  <script type="module" src="/assets/logs.js"></script>
   {{page_assets}}
 </head>
 <body class="{{section}}">
   <a class="skip-link" href="#main-content">Skip to content</a>
   <nav class="media-nav" aria-label="Main navigation">
-    <a class="media-brand" href="/"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg><span>Media Downloader</span></a>
-    <a href="/" {{home_current}}>Overview</a>
-    <a href="/telegram/" {{telegram_current}}>Telegram</a>
-    <a href="/jav/" {{jav_current}}>JAV</a>
-    <a href="/p91/" {{p91_current}}>91Porn</a>
-    <a href="/pornhub/" {{pornhub_current}}>Pornhub</a>
+    <a class="media-brand" aria-label="Media Downloader home" href="/"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg><span>Media Downloader</span></a>
+    <div class="sources">
+      <a href="/" {{home_current}}>Overview</a>
+      <a href="/telegram/" {{telegram_current}}>Telegram</a>
+      <a href="/jav/" {{jav_current}}>JAV</a>
+      <a href="/p91/" {{p91_current}}>91Porn</a>
+      <a href="/pornhub/" {{pornhub_current}}>Pornhub</a>
+    </div>
+    <button id="toggle-logs" aria-controls="logs-panel" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg>Logs</button>
     <a href="/settings/" {{settings_current}}>Settings</a>
     <button id="theme-toggle" class="theme-switch" type="button" aria-label="Change color theme">Light</button>
   </nav>
-  <main id="main-content" class="shell" tabindex="-1">
-    {{header}}
-    {{content}}
-  </main>
+  <div class="viewport">
+    <main id="main-content" class="shell" tabindex="-1">
+      {{header}}
+      {{content}}
+    </main>
+  </div>
+  {{log_panel}}
   <div id="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

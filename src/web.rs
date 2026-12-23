@@ -121,49 +121,13 @@ pub(crate) fn router(engines: &[crate::runtime::RunningEngine]) -> Router {
 }
 
 fn page(section: &str) -> Html<String> {
-    let (name, description, mark, content, actions) = match section {
-        "settings" => (
-            "Settings",
-            "Storage, server and schedules",
-            "S",
-            include_str!("../web/pages/settings.html"),
-            "",
-        ),
-        "telegram" => (
-            "Telegram",
-            "Messages and chat subscriptions",
-            "T",
-            include_str!("../web/pages/telegram.html"),
-            "",
-        ),
-        "jav" => (
-            "JAV",
-            "Videos and scheduled downloads",
-            "J",
-            include_str!("../web/pages/jav.html"),
-            "",
-        ),
-        "p91" => (
-            "91Porn",
-            "Videos and scheduled downloads",
-            "91",
-            include_str!("../web/pages/p91.html"),
-            "",
-        ),
-        "pornhub" => (
-            "Pornhub",
-            "Video sources and scheduled downloads",
-            "P",
-            include_str!("../web/pages/pornhub.html"),
-            "",
-        ),
-        _ => (
-            "Media Downloader",
-            "",
-            "",
-            include_str!("../web/pages/home.html"),
-            "",
-        ),
+    let (name, content) = match section {
+        "settings" => ("Settings", include_str!("../web/pages/settings.html")),
+        "telegram" => ("Telegram", include_str!("../web/pages/telegram.html")),
+        "jav" => ("JAV", include_str!("../web/pages/jav.html")),
+        "p91" => ("91Porn", include_str!("../web/pages/p91.html")),
+        "pornhub" => ("Pornhub", include_str!("../web/pages/pornhub.html")),
+        _ => ("Media Downloader", include_str!("../web/pages/home.html")),
     };
     let home = section == "home";
     let title = if home {
@@ -176,9 +140,6 @@ fn page(section: &str) -> Html<String> {
     } else {
         include_str!("../web/header.html")
             .replace("{{name}}", name)
-            .replace("{{description}}", description)
-            .replace("{{mark}}", mark)
-            .replace("{{actions}}", actions)
             .replace(
                 "{{connection}}",
                 if section == "settings" {
@@ -189,14 +150,9 @@ fn page(section: &str) -> Html<String> {
             )
     };
     let asset = if section == "pornhub" { "ph" } else { section };
-    let mut assets = format!(
+    let assets = format!(
         r#"<link rel="stylesheet" href="/assets/{asset}.css"><script type="module" src="/assets/{asset}.js"></script>"#
     );
-    if !home {
-        assets.push_str(
-            r#"<link rel="stylesheet" href="/assets/logs.css"><script type="module" src="/assets/logs.js"></script>"#,
-        );
-    }
     // Every substitution is application-owned static content, never user input.
     let mut html = include_str!("../web/shell.html")
         .replace("{{title}}", &title)
@@ -219,6 +175,10 @@ fn page(section: &str) -> Html<String> {
             .replace(
                 "{{history_pagination}}",
                 include_str!("../web/history-pagination.html"),
+            )
+            .replace(
+                "{{video_browser}}",
+                include_str!("../web/video-browser.html"),
             )
             .replace("{{task_table}}", include_str!("../web/task-table.html")),
     )
