@@ -7,17 +7,21 @@ use std::time::Duration;
 
 use anyhow::Context;
 
+use super::mpegts::Joiner;
 use crate::jav::source::stream::m3u8::M3u8Info;
 
 #[derive(Debug)]
-pub(super) struct CorruptInput(String);
+pub(super) struct CorruptInput {
+    message: String,
+    segments: String,
+}
 
 impl std::fmt::Display for CorruptInput {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "ffmpeg reported corrupt input packets: {}",
-            self.0
+            "ffmpeg reported corrupt input packets ({}): {}",
+            self.segments, self.message
         )
     }
 }
@@ -93,32 +97,58 @@ pub(super) fn validate_output(path: &Path, duration: Option<f64>) -> anyhow::Res
     Ok(())
 }
 
+/// One continuous track, and what was found while joining its segments.
+#[derive(Debug)]
+pub(super) struct Track {
+    file: tempfile::NamedTempFile,
+    joiner: Joiner,
+}
+
+impl Track {
+    pub(super) fn path(&self) -> &Path {
+        self.file.path()
+    }
+}
+
 /// Assemble a continuous input so probing is not limited to the first TS segment.
 pub(super) fn assemble_track(
     dir: &Path,
     info: &M3u8Info,
     running: impl Fn() -> bool,
-) -> anyhow::Result<tempfile::NamedTempFile> {
+) -> anyhow::Result<Track> {
     anyhow::ensure!(!info.segments.is_empty(), "playlist contained no segments");
     let mut raw = tempfile::NamedTempFile::new_in(dir)?;
     let mut writer = std::io::BufWriter::new(raw.as_file_mut());
-    let init = info.init_segment.as_ref().map(|_| dir.join("init.mp4"));
-    for path in init
-        .into_iter()
-        .chain((0..info.segments.len()).map(|i| dir.join(format!("{i}.ts"))))
-    {
+    let mut joiner = Joiner::new();
+    let open = |path: &Path| {
+        std::fs::File::open(path)
+            .with_context(|| format!("missing media segment {}", path.display()))
+    };
+    // An init segment means fragmented MP4, which has no packet counters.
+    let fragmented = info.init_segment.is_some();
+    if fragmented {
         anyhow::ensure!(running(), "merge interrupted");
-        let file = std::fs::File::open(&path)
-            .with_context(|| format!("missing media segment {}", path.display()))?;
+        let path = dir.join("init.mp4");
         anyhow::ensure!(
-            copy_while(&file, &mut writer, &running)? > 0,
+            copy_while(&open(&path)?, &mut writer, &running)? > 0,
             "empty media segment {}",
             path.display()
         );
     }
+    for index in 0..info.segments.len() {
+        anyhow::ensure!(running(), "merge interrupted");
+        let path = dir.join(format!("{index}.ts"));
+        let file = open(&path)?;
+        let copied = if fragmented {
+            copy_while(&file, &mut writer, &running)?
+        } else {
+            joiner.append(index, &file, &mut writer, &running)?
+        };
+        anyhow::ensure!(copied > 0, "empty media segment {}", path.display());
+    }
     writer.flush()?;
     drop(writer);
-    Ok(raw)
+    Ok(Track { file: raw, joiner })
 }
 
 pub(super) fn merge_segments(
@@ -134,6 +164,11 @@ pub(super) fn merge_segments(
         .as_deref()
         .map(|audio| assemble_track(&temp_dir.join("audio"), audio, &running))
         .transpose()?;
+    let segments = match &audio {
+        Some(audio) => format!("video: {}; audio: {}", video.joiner, audio.joiner),
+        None => video.joiner.to_string(),
+    };
+    log::debug!("merging {}: {segments}", final_path.display());
     // Inspect the continuous track, not just its first segment: audio can start
     // later in a muxed HLS stream. AAC-LC already works in MP4 and Emby.
     let audio_input = audio.as_ref().unwrap_or(&video).path();
@@ -265,7 +300,11 @@ pub(super) fn merge_segments(
         let mut message = String::new();
         errors.read_to_string(&mut message)?;
         if message.contains("corrupt input packet in stream") {
-            return Err(CorruptInput(message.trim().to_string()).into());
+            return Err(CorruptInput {
+                message: message.trim().to_string(),
+                segments,
+            }
+            .into());
         }
         if reserve_moov && message.contains("reserved_moov_size") && message.contains("too small") {
             log::info!(
@@ -345,7 +384,7 @@ fn same_filesystem(a: &Path, b: &Path) -> bool {
 /// Callers check before opening the file. Recheck between large blocks so
 /// a pause or cancel is observed during long copies.
 /// `io::copy` still uses kernel copy offloading where available.
-fn copy_while(
+pub(super) fn copy_while(
     source: &std::fs::File,
     destination: &mut impl Write,
     running: impl Fn() -> bool,

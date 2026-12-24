@@ -5,6 +5,7 @@
 //! a later resume only fetches the missing segments.
 
 mod merge;
+mod mpegts;
 mod segment;
 
 use anyhow::Context;
@@ -181,13 +182,10 @@ pub async fn download_video(ctx: Arc<AppCtx>, card: VideoCard, request: Download
         };
         if !retried_corruption
             && control(&ctx, &id) == TaskState::Running
-            && result
-                .as_ref()
-                .is_err_and(|error| error.is::<merge::CorruptInput>())
+            && let Err(error) = &result
+            && error.is::<merge::CorruptInput>()
         {
-            log::info!(
-                "[{id}] corrupt input packets detected; downloading fresh HLS segments once"
-            );
+            log::info!("[{id}] downloading fresh HLS segments once: {error:#}");
             // All transfer and merge workers have finished. Invalidate the
             // manifest so prepare_track discards this suspect cache on retry.
             if let Err(error) = tokio::fs::remove_file(temp_dir.join("playlist.json")).await {
