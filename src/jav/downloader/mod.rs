@@ -947,6 +947,8 @@ async fn fetch_segment(
             Ok::<_, anyhow::Error>((key.clone(), encryption.iv))
         })
         .transpose()?;
+    // Unknown when the server omits it or the body is transparently decompressed.
+    let declared_length = resp.content_length();
     let tmp = path.with_extension("part");
     // A bounded queue and buffered blocking writer keep memory independent of
     // segment length. The writer owns every chunk; no whole-body copy is made.
@@ -1003,6 +1005,13 @@ async fn fetch_segment(
             anyhow::ensure!(
                 length == expected,
                 "incomplete HLS byte range for {}",
+                log_url(&segment.url)
+            );
+        }
+        if let Some(expected) = declared_length {
+            anyhow::ensure!(
+                length == expected,
+                "incomplete media segment {}: received {length} of {expected} bytes",
                 log_url(&segment.url)
             );
         }
