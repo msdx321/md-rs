@@ -23,6 +23,7 @@ use crate::runtime::web::{ApiError, ApiResult};
 pub fn router(ctx: Arc<AppCtx>) -> Router {
     Router::new()
         .route("/api/status", get(status))
+        .route("/api/cookie/refresh", post(refresh_cookie))
         .route("/api/access/check", post(check_access))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/videos", get(list_videos))
@@ -53,9 +54,18 @@ fn status_snapshot(ctx: &AppCtx) -> Value {
     let cfg = ctx.config();
     let history = ctx.history_summary();
     let active = ctx.transfers.running_task_count();
+    let snap = ctx.cookie_snapshot();
     json!({
         "access_configured": cfg.request_cookie().is_some(),
+        "account_configured": cfg.account_configured(),
         "session_ready": ctx.session().is_warm(),
+        "cookie_configured": snap.configured,
+        "cookie_source": snap.source.as_str(),
+        "cookie_age_secs": snap.age_secs,
+        "cookie_refreshing": snap.refreshing,
+        "cookie_error": snap.last_error,
+        "cookie_minting": ctx.cookie_minting_available(),
+        "browser_running": ctx.browser_running(),
         "prefer_hd": cfg.prefer_hd,
         "site": cfg.site_base,
         "save_path": cfg.save_path,
@@ -71,6 +81,27 @@ fn status_snapshot(ctx: &AppCtx) -> Value {
         "scheduler": ctx.scheduler_status(),
         "version": env!("CARGO_PKG_VERSION"),
     })
+}
+
+/// Clear Cloudflare's challenge in a browser and adopt the resulting cookie.
+async fn refresh_cookie(State(ctx): State<Arc<AppCtx>>) -> ApiResult<Json<Value>> {
+    if !ctx.cookie_minting_available() {
+        return Err(ApiError::bad_request(
+            "automatic cookie minting is disabled; \
+             enable it or include a cf_clearance value in the session cookie first",
+        ));
+    }
+    let (_, fetch) = ctx.request_context();
+    fetch
+        .refresh_cookie("manual refresh from the UI", true)
+        .await
+        .map_err(|e| ApiError::internal(format!("cookie refresh failed: {e}")))?;
+    let snap = ctx.cookie_snapshot();
+    Ok(Json(json!({
+        "ok": true,
+        "cookie_source": snap.source.as_str(),
+        "cookie_age_secs": snap.age_secs,
+    })))
 }
 
 /// Fetch the first listing page to confirm the configured site and cookie work.
@@ -97,6 +128,16 @@ async fn put_config(
     State(ctx): State<Arc<AppCtx>>,
     Json(patch): Json<Value>,
 ) -> ApiResult<Json<Config>> {
+    // A disconnected client must not interrupt publication after the file is saved.
+    ctx.transfers
+        .jobs
+        .spawn(apply_config_patch(Arc::clone(&ctx), patch))
+        .ok_or_else(|| ApiError::bad_request("service shutting down; settings rejected"))?
+        .await
+        .map_err(|error| ApiError::internal(format!("settings task failed: {error}")))?
+}
+
+async fn apply_config_patch(ctx: Arc<AppCtx>, patch: Value) -> ApiResult<Json<Config>> {
     let _update = ctx.config_update.lock().await;
     let current = serde_json::to_value(ctx.config())?;
     let mut merged = current;
@@ -427,8 +468,15 @@ async fn events(State(ctx): State<Arc<AppCtx>>) -> impl IntoResponse {
         }
     });
     // WatchStream emits its current value immediately, flushing the SSE body
-    // even when no tasks are running.
-    let statuses = WatchStream::new(ctx.transfers.subscribe_status()).map(move |()| {
+    // even when no tasks are running. All three streams then push state changes.
+    let changes = futures_util::stream::select(
+        WatchStream::new(ctx.transfers.subscribe_status()),
+        futures_util::stream::select(
+            WatchStream::from_changes(ctx.subscribe_cookie()),
+            WatchStream::from_changes(ctx.session().subscribe()),
+        ),
+    );
+    let statuses = changes.map(move |()| {
         Ok::<_, Infallible>(
             Event::default()
                 .event("status")

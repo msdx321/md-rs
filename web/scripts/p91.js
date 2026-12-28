@@ -11,6 +11,7 @@ bindTabs(document.querySelectorAll('[role="tab"]'), (tab) => {
 
 // ── status ────────────────────────────────────────────────────────────────
 let accessCheckPending = false;
+let cookieRefreshPending = false;
 let latestStatus;
 let statusRevision = 0;
 function renderStatus(s) {
@@ -18,9 +19,14 @@ function renderStatus(s) {
   historyPeriod("p91", s.history_retention_days);
   $("history-empty").textContent = `No downloads in the last ${s.history_retention_days} days.`;
   statusRevision += 1;
-  $('pill-access').textContent = s.access_configured
-    ? 'Cookie configured'
-    : 'Guest access';
+  const src = s.cookie_source === 'browser' ? 'automatic' : 'manual';
+  // A listing that loaded without a challenge needs no clearance cookie.
+  const siteReady = s.cookie_configured || s.session_ready;
+  $('pill-access').textContent = s.cookie_refreshing ? 'Refreshing access…'
+    : s.cookie_error ? 'Access refresh failed'
+    : siteReady ? (s.account_configured ? 'Site access ready · Account cookie set' : 'Site access ready · Guest')
+    : s.cookie_minting ? 'Site access pending' : 'Clearance cookie missing';
+  $('pill-access').className = 'pill ' + (s.cookie_refreshing ? '' : s.cookie_error || !siteReady ? 'err' : 'ok');
   const sched = s.scheduler;
   $('pill-sched').textContent = sched.running ? 'Job running'
     : sched.enabled ? 'Next run: ' + dateTime(sched.next_run_at) : 'Schedule disabled';
@@ -29,19 +35,49 @@ function renderStatus(s) {
   $('stat-bytes').textContent = bytes(s.downloaded_bytes);
   $('stat-active').textContent = s.active_tasks;
 
-  $('btn-check-access').disabled = accessCheckPending;
+  $('btn-refresh-cookie').disabled = !s.cookie_minting || s.cookie_refreshing || cookieRefreshPending;
+  const clearance = $('cookie-detail');
+  if (clearance) {
+    if (s.cookie_refreshing) {
+      clearance.textContent = 'Refreshing site access. Waiting for the browser to finish.';
+    } else if (s.cookie_error) {
+      clearance.textContent = 'Clearance refresh failed: ' + s.cookie_error;
+    } else if (s.cookie_configured) {
+      const age = s.cookie_age_secs == null ? '' : `, ${duration(s.cookie_age_secs)} old`;
+      clearance.textContent = `Access cookie: ${src}${age}. Reused until the site rejects it.` +
+        (s.browser_running ? ' Browser ready.' : '');
+    } else if (s.cookie_minting) {
+      clearance.textContent = 'Site access will refresh automatically when needed.';
+    } else if (s.session_ready) {
+      clearance.textContent = 'Automatic site access is disabled. The site currently loads without a clearance cookie.';
+    } else {
+      clearance.textContent = 'Automatic site access is disabled. Paste a cf_clearance value in the session cookie field.';
+    }
+  }
+
+  $('btn-check-access').disabled = accessCheckPending || s.cookie_refreshing;
   const detail = $('access-detail');
   if (detail) {
     if (accessCheckPending) {
       detail.textContent = 'Requesting the listing to confirm access…';
-    } else if (s.access_configured) {
-      detail.textContent = `Cookie configured; login validity is not verified. ${s.prefer_hd ? 'HD is requested first, with standard-quality fallback.' : 'Standard quality is selected.'}`;
+    } else if (s.account_configured) {
+      detail.textContent = `Account cookie configured; login validity is not verified. ${s.prefer_hd ? 'HD is requested first, with standard-quality fallback.' : 'Standard quality is selected.'}`;
     } else {
-      detail.textContent = 'Browsing as a guest. Only the standard-quality file is available without a cookie.';
+      detail.textContent = 'Browsing as a guest. Only the standard-quality file is available without an account cookie.';
     }
     if (!s.session_ready) detail.textContent += ' Visiting the listing will establish the site session.';
   }
+
+  $('settings-banner').innerHTML = (siteReady || s.cookie_minting) ? '' :
+    '<div class="banner warn">Cloudflare clearance is not configured. Enable automatic site access ' +
+    'or include a cf_clearance cookie in the session cookie field.</div>';
 }
+
+const duration = (secs) => {
+  if (secs < 60) return `${secs}s`;
+  if (secs < 3600) return `${Math.floor(secs / 60)}m`;
+  return `${Math.floor(secs / 3600)}h`;
+};
 
 async function loadStatus() {
   const revision = statusRevision;
@@ -94,7 +130,8 @@ const { loadTasks, loadHistory, receiveTask, mutateTasks, linkBrowser } = create
 
 // ── settings ──────────────────────────────────────────────────────────────
 const FIELDS = ['cookie', 'user_agent', 'site_base', 'prefer_hd', 'hd_only',
-  'title_filter', 'title_filter_regex', 'max_pages', 'min_duration_secs', 'concurrent_videos'];
+  'title_filter', 'title_filter_regex', 'max_pages', 'min_duration_secs', 'concurrent_videos',
+  'browser_enabled', 'browser_path', 'browser_profile_dir'];
 
 const syncPresets = bindSettingPresets({
   max_pages: presets.pages,
@@ -269,6 +306,22 @@ $('btn-resume').onclick = async () => {
   toast(`Resumed ${r.count} task(s)`, 'ok');
 };
 $('settings-form').onsubmit = (event) => { event.preventDefault(); if (!settingsSaving && settingsChanged()) saveSettings(); };
+$('btn-refresh-cookie').onclick = async () => {
+  if ($('btn-refresh-cookie').disabled) return;
+  cookieRefreshPending = true;
+  if (latestStatus) renderStatus({ ...latestStatus, cookie_refreshing: true, cookie_error: null });
+  $('btn-refresh-cookie').disabled = true;
+  try {
+    await api('/p91/api/cookie/refresh', { method: 'POST' });
+    toast('Fresh clearance cookie adopted', 'ok');
+  } catch (e) {
+    toast(e.message, 'err');
+  } finally {
+    cookieRefreshPending = false;
+    await loadStatus();
+    if (latestStatus) renderStatus(latestStatus);
+  }
+};
 $('btn-check-access').onclick = async () => {
   if ($('btn-check-access').disabled) return;
   accessCheckPending = true;

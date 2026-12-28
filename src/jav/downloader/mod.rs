@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::cloudflare::log_url;
 use crate::jav::app::{AppCtx, DownloadRequest, TaskState, now_rfc3339};
-use crate::jav::source::http::{Fetcher, MediaRejected, log_url, validate_media_body};
+use crate::jav::source::http::{Fetcher, MediaRejected, validate_media_body};
 use crate::jav::source::scraper::VideoCard;
 use crate::jav::source::stream::m3u8::{M3u8Info, Segment};
 use crate::jav::source::stream::{self, StreamKind};

@@ -95,18 +95,31 @@
         <label for="max_pages">Listing pages to scan</label>
         <input id="max_pages" type="number" required min="1" max="20">
       </div></div></div>
-<div class="settings-card"><h3>Site access</h3><p class="settings-description">Browsing as a guest works without a cookie. HD needs an account with VIP status.</p><div class="form">      <div class="field full">
+<div class="settings-card"><h3>Site access</h3><p class="settings-description">Automatic clearance handles Cloudflare access for you. Browsing as a guest still works for standard quality; HD needs an account with VIP status.</p><div class="form">
+      <div class="field">
+        <label for="browser_enabled">Automatic site access</label>
+        <select id="browser_enabled">
+          <option value="true">Enabled</option>
+          <option value="false">Disabled (paste a cookie instead)</option>
+        </select>
+      </div>
+      <div class="field full">
+        <label for="btn-refresh-cookie">Clearance cookie</label>
+        <button type="button" id="btn-refresh-cookie" class="secondary">Refresh cookie now</button>
+        <span class="hint" id="cookie-detail">Checking…</span>
+      </div>
+      <div class="field full">
         <label for="cookie">Logged-in session cookie</label>
         <textarea id="cookie" placeholder="leave empty to browse as a guest"></textarea>
         <span class="hint">Paste the full Cookie request header from a signed-in browser, not just <code>CLIPSHARE</code>; the login also depends on cookies such as <code>91username</code>, <code>SUID</code> and <code>USERNAME</code>. It is stored locally in <code>config/p91.yaml</code>.</span>
       </div>
       <div class="field full">
-        <label for="btn-check-access">Site access</label>
+        <label for="btn-check-access">Account access</label>
         <button type="button" id="btn-check-access" class="secondary">Check access now</button>
         <span class="hint" id="access-detail">Checking…</span>
       </div></div></div>
     </div>
-    <details class="settings-advanced"><summary>Advanced settings <span>User agent and site override</span></summary>
+    <details class="settings-advanced"><summary>Advanced settings <span>Browser, user agent and site override</span></summary>
     <div class="settings-grid">
 <div class="settings-card"><h3>Site</h3><div class="form"><div class="field full">
         <label for="site_base">Site base URL</label>
@@ -117,6 +130,16 @@
         <input id="user_agent" placeholder="leave empty to use the browser's own">
         <span class="hint">For a pasted cookie, use the User-Agent from the browser that issued it.</span>
       </div></div></div>
+<div class="settings-card"><h3>Browser</h3><p class="settings-description">Changes apply after saving.</p><div class="form">      <div class="field">
+        <label for="browser_path">Chromium binary</label>
+        <input id="browser_path" placeholder="auto-detect">
+        <span class="hint">Empty auto-detects; the container sets <code>$CHROME_PATH</code>.</span>
+      </div>
+      <div class="field">
+        <label for="browser_profile_dir">Browser profile directory</label>
+        <input id="browser_profile_dir" placeholder="browser-profile">
+      </div>
+</div></div>
     </div></details>
     </fieldset>
     <div id="settings-error" class="banner err" role="alert" hidden></div>

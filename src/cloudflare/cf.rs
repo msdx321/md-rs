@@ -4,7 +4,7 @@
 //! matter how convincing its TLS fingerprint is: the interstitial runs
 //! JavaScript from `challenge-platform/.../orchestrate/` and only then issues
 //! the `cf_clearance` cookie. A real browser therefore has to produce the
-//! cookie; [`crate::jav::source::browser`] does that, and this module holds the result.
+//! cookie; [`crate::cloudflare::browser`] does that, and this module holds the result.
 //!
 //! The cookie is bound to the IP and client fingerprint that earned it,
 //! including the user agent, platform, Client Hints and TLS/HTTP2 profile.
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use wreq_util::Platform;
 
-use crate::jav::source::http::EMULATION_PLATFORM;
+use crate::cloudflare::EMULATION_PLATFORM;
 
 const GREASE_CHARS: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
 const GREASE_VERSIONS: [&str; 3] = ["8", "99", "24"];
@@ -609,10 +609,10 @@ mod tests {
         ));
         assert!(is_cloudflare_challenge("window._cf_chl_opt = {}"));
         assert!(!is_cloudflare_challenge(include_str!(
-            "../fixtures/missav_listing.html"
+            "../jav/fixtures/missav_listing.html"
         )));
         assert!(!is_cloudflare_challenge(include_str!(
-            "../fixtures/missav_video.html"
+            "../jav/fixtures/missav_video.html"
         )));
         assert!(!is_cloudflare_challenge("<title>Popular</title>"));
     }

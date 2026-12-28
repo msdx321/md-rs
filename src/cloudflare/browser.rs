@@ -35,11 +35,11 @@ use headless_chrome::browser::transport::{SessionId, Transport};
 use headless_chrome::browser::{DEFAULT_ARGS, default_executable};
 use headless_chrome::protocol::cdp::{Browser, Emulation, Memory, Network, Page, Runtime, Target};
 
-use crate::jav::source::cf::{
+use crate::cloudflare::EMULATION_PLATFORM;
+use crate::cloudflare::cf::{
     MintedCookie, chrome_brand_versions, host_platform_name, sec_ch_ua_header,
     sec_ch_ua_platform_header,
 };
-use crate::jav::source::http::EMULATION_PLATFORM;
 
 /// Tunables for the minting browser.
 #[derive(Debug, Clone)]
@@ -74,7 +74,7 @@ impl BrowserOptions {
 
 /// Owns a lazily launched browser and mints cookies with it.
 ///
-/// Exclusivity is already guaranteed by the [`crate::jav::source::cf::CookieStore`] gate, so
+/// Exclusivity is already guaranteed by the [`crate::cloudflare::cf::CookieStore`] gate, so
 /// only one mint can be in flight; the mutex exists so the cached browser can be
 /// moved onto the blocking thread that drives it.
 pub struct BrowserMinter {
@@ -94,8 +94,8 @@ impl BrowserMinter {
         }
     }
 
-    /// A [`crate::jav::source::cf::MintFn`] bound to this minter.
-    pub fn mint_fn(self: &Arc<Self>) -> crate::jav::source::cf::MintFn {
+    /// A [`crate::cloudflare::cf::MintFn`] bound to this minter.
+    pub fn mint_fn(self: &Arc<Self>) -> crate::cloudflare::cf::MintFn {
         let this = Arc::clone(self);
         Arc::new(move || {
             let this = Arc::clone(&this);
@@ -510,7 +510,7 @@ fn mint_in_context(
         )
         .map_err(|e| format!("cannot set browser user agent: {e}"))?;
     log::debug!("waiting for Cloudflare clearance in the mint tab");
-    let target_url = crate::jav::source::http::log_url(&opts.target_url);
+    let target_url = crate::cloudflare::log_url(&opts.target_url);
     let navigation = transport
         .call_method_on_target(
             session.clone(),

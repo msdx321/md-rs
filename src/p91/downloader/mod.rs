@@ -487,6 +487,7 @@ mod tests {
                     wreq::Client::builder().no_proxy().build().unwrap(),
                     String::new(),
                     ctx.session(),
+                    Arc::new(crate::cloudflare::cf::CookieStore::new("", "", None)),
                 );
                 download_file(&ctx, &fetch, "test", &url, false, &url, &path).await
             })

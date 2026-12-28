@@ -11,6 +11,7 @@ use super::listing::{page_suffix, title_matcher};
 pub const FILE: crate::configuration::ConfigFile<Config> =
     crate::configuration::ConfigFile::new(crate::configuration::P91_FILE).with_groups(&[
         &["cookie", "site_base", "user_agent"],
+        &["browser_enabled", "browser_path", "browser_profile_dir"],
         &["links", "max_pages", "popular_path", "top_n"],
         &[
             "hd_only",
@@ -47,6 +48,12 @@ pub struct Config {
     pub cookie: String,
     /// Optional user agent override.
     pub user_agent: String,
+    /// Chromium/Chrome binary for cookie minting. Empty means auto-detect.
+    pub browser_path: PathBuf,
+    /// Parent directory for Chromium profiles, each owned by one browser process.
+    pub browser_profile_dir: PathBuf,
+    /// Turn off browser-driven cookie minting entirely.
+    pub browser_enabled: bool,
 
     // ── scheduled job ─────────────────────────────────────────────────────
     /// Target number of new completed downloads per run, in listing order.
@@ -83,6 +90,9 @@ impl Default for Config {
             links: Vec::new(),
             cookie: String::new(),
             user_agent: String::new(),
+            browser_path: PathBuf::new(),
+            browser_profile_dir: PathBuf::from("browser-profile"),
+            browser_enabled: true,
             top_n: 10,
             title_filter: String::new(),
             title_filter_regex: false,
@@ -184,6 +194,34 @@ impl Config {
     pub fn request_cookie(&self) -> Option<String> {
         let configured = self.cookie.trim().trim_end_matches(';').trim();
         (!configured.is_empty()).then(|| configured.to_string())
+    }
+
+    /// An additional cookie signals account configuration, not verified login.
+    pub fn account_configured(&self) -> bool {
+        let header = self.cookie.trim();
+        let cookies = match header.split_once(':') {
+            Some((name, value)) if name.eq_ignore_ascii_case("cookie") => value,
+            _ => header,
+        };
+        cookies.split([';', '\n', '\r']).any(|pair| {
+            let Some((name, value)) = pair.split_once('=') else {
+                return false;
+            };
+            let name = name.trim();
+            !name.is_empty() && name != "cf_clearance" && !value.trim().is_empty()
+        })
+    }
+
+    /// A manual `cf_clearance` value embedded in the imported account cookie.
+    /// It seeds the shared clearance store when automatic minting is disabled.
+    pub fn clearance_cookie(&self) -> String {
+        let Some(cookie) = self.request_cookie() else {
+            return String::new();
+        };
+        if !cookie.contains("cf_clearance=") {
+            return String::new();
+        }
+        crate::cloudflare::normalize_cf_clearance(&cookie)
     }
 }
 

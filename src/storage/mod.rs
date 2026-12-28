@@ -1,4 +1,5 @@
 //! Application persistence: shared database lifecycle and provider repositories.
+pub(crate) mod cookie;
 pub mod jav;
 pub mod p91;
 pub mod ph;
@@ -175,7 +176,7 @@ impl Database {
             .context("missing schema version")?
             .get(0)?;
         anyhow::ensure!(
-            version <= 9,
+            version <= 10,
             "database schema version {version} is newer than this app supports"
         );
         if version == 0 {
@@ -213,6 +214,10 @@ impl Database {
         if version < 9 {
             tx.execute_batch(include_str!("schema-v9.sql")).await?;
             tx.execute_batch("PRAGMA user_version=9").await?;
+        }
+        if version < 10 {
+            tx.execute_batch(include_str!("schema-v10.sql")).await?;
+            tx.execute_batch("PRAGMA user_version=10").await?;
         }
         tx.commit().await?;
         Ok(Self(Arc::new(Mutex::new(connection))))

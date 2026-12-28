@@ -69,7 +69,7 @@ pub fn cloudflare_hint(err: &str) -> String {
         return err.to_string();
     }
     let looks_blocked =
-        crate::jav::source::cf::is_challenge_error(err) || lower.contains("forbidden");
+        crate::cloudflare::cf::is_challenge_error(err) || lower.contains("forbidden");
     if looks_blocked {
         format!(
             "{err} (Cloudflare rejected the request — a fresh cf_clearance cookie may be needed)"

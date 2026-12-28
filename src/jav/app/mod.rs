@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 
+use crate::cloudflare::browser::{BrowserMinter, BrowserOptions};
+use crate::cloudflare::cf::{CookieSnapshot, CookieStore, MintFn};
 use crate::jav::config::{Config, FILE};
-use crate::jav::source::browser::{BrowserMinter, BrowserOptions};
-use crate::jav::source::cf::{CookieSnapshot, CookieStore, MintFn};
 use crate::jav::source::http::{Fetcher, build_client};
 use crate::jav::storage::{HistorySummary, Provider, Record, Repository};
 use crate::runtime::download_slots::{DownloadSlot, DownloadSlots};
@@ -896,7 +896,7 @@ async fn build_cookie_plumbing(
     {
         let automatic_user_agent = cfg.user_agent.trim().is_empty();
         if !automatic_user_agent
-            || crate::jav::source::cf::user_agent_compatible_with_host(&cookie.user_agent)
+            || crate::cloudflare::cf::user_agent_compatible_with_host(&cookie.user_agent)
         {
             store.restore(cookie.value, cookie.user_agent, automatic_user_agent);
         } else {

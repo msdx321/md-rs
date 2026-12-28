@@ -26,8 +26,9 @@ use dom_query::Document;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::cloudflare::log_url;
 use crate::jav::config::Config;
-use crate::jav::source::http::{Fetcher, log_url};
+use crate::jav::source::http::Fetcher;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoCard {

@@ -1,12 +1,15 @@
 //! Shared application context: configuration, HTTP client, dedup ledger,
 //! live task registry and the SSE fan-out channel.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+use crate::cloudflare::browser::{BrowserMinter, BrowserOptions};
+use crate::cloudflare::cf::{CookieSnapshot, CookieStore, MintFn};
 use crate::p91::config::{Config, FILE};
 use crate::p91::source::http::{DEFAULT_USER_AGENT, Fetcher, Session, build_client};
 use crate::p91::storage::{HistorySummary, Provider, Record, Repository};
@@ -44,8 +47,14 @@ pub struct AppCtx {
     pub(crate) download_limiter: Arc<crate::runtime::download_limiter::DownloadLimiter>,
     client: wreq::Client,
     session: Session,
+    /// Live `cf_clearance` cookie, shared with every `Fetcher`.
+    cookies: Arc<CookieStore>,
+    /// Headless browser that mints new cookies; `None` only when the user
+    /// explicitly disabled automatic minting.
+    browser: RwLock<Option<Arc<BrowserMinter>>>,
     pub(crate) config_update: tokio::sync::Mutex<()>,
     ledger: Repository,
+    database: Database,
     pub(crate) transfers: VideoTasks,
     scheduler: Mutex<SchedulerStatus>,
     /// Serialises the daily job so a manual trigger cannot race the timer.
@@ -61,18 +70,22 @@ impl AppCtx {
         common: watch::Receiver<crate::configuration::app::Config>,
         download_limiter: Arc<crate::runtime::download_limiter::DownloadLimiter>,
     ) -> anyhow::Result<Self> {
-        let ledger = Repository::load(database, Provider::P91).await?;
+        let client = build_client()?;
+        let ledger = Repository::load(database.clone(), Provider::P91).await?;
         let session = Session::new();
         session.set_configured_cookies(cfg.request_cookie().as_deref(), &cfg.site_base);
-        let client = build_client()?;
+        let (cookies, browser) = build_cookie_plumbing(&cfg, &database).await?;
         Ok(Self {
             cfg: RwLock::new(cfg),
             common,
             download_limiter,
             client,
             session,
+            cookies,
+            browser: RwLock::new(browser),
             config_update: tokio::sync::Mutex::new(()),
             ledger,
+            database,
             transfers: VideoTasks::new(),
             scheduler: Mutex::new(SchedulerStatus::default()),
             daily_lock: tokio::sync::Mutex::new(()),
@@ -95,23 +108,62 @@ impl AppCtx {
         config
     }
 
-    /// Persist settings and re-seed the session when its credentials change.
+    /// Persist settings and apply changes to the live cookie/browser state.
     pub async fn update_config(&self, cfg: Config) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.transfers.jobs.is_closed(),
             "service shutting down; settings rejected"
         );
         let cfg = FILE.save_off_thread(cfg).await?;
-        self.apply_config(cfg);
+        self.apply_config(cfg).await;
         Ok(())
     }
 
     /// Publish configuration and its cookie generation under the same lock.
-    fn apply_config(&self, cfg: Config) {
+    async fn apply_config(&self, cfg: Config) {
+        let previous = self.config();
+        let browser_changed = cfg.browser_enabled != previous.browser_enabled
+            || cfg.browser_path != previous.browser_path
+            || cfg.browser_profile_dir != previous.browser_profile_dir
+            || cfg.site_base != previous.site_base
+            || cfg.popular_path != previous.popular_path
+            || cfg.links != previous.links
+            || cfg.user_agent != previous.user_agent;
+        let credentials_changed = cfg.cookie != previous.cookie
+            || cfg.user_agent != previous.user_agent
+            || cfg.site_base != previous.site_base;
+        let session_changed = cfg.cookie != previous.cookie || cfg.site_base != previous.site_base;
+        let cookie_update = if browser_changed || credentials_changed {
+            let gate = self.cookies.gate.lock().await;
+            if browser_changed {
+                let old = self.browser.read().expect("browser lock poisoned").clone();
+                if let Some(browser) = old {
+                    browser.shutdown().await;
+                }
+                *self.browser.write().expect("browser lock poisoned") = build_browser(&cfg);
+            }
+            let minter = self
+                .browser
+                .read()
+                .expect("browser lock poisoned")
+                .as_ref()
+                .map(|b| persistent_minter(b, &cfg, &self.database));
+            let credentials =
+                credentials_changed.then(|| (cfg.clearance_cookie(), cfg.user_agent.clone()));
+            Some((gate, minter, credentials))
+        } else {
+            None
+        };
+
+        // Match request_context's lock order. Retire old fetchers before the
+        // shared store can expose credentials for the replacement session.
         let mut current = self.cfg.write().expect("config lock poisoned");
-        if cfg.cookie != current.cookie || cfg.site_base != current.site_base {
+        if session_changed {
             self.session
                 .set_configured_cookies(cfg.request_cookie().as_deref(), &cfg.site_base);
+        }
+        if let Some((mut gate, minter, credentials)) = cookie_update {
+            self.cookies.reconfigure(&mut gate, minter, credentials);
         }
         *current = cfg;
         drop(current);
@@ -126,13 +178,40 @@ impl AppCtx {
         } else {
             cfg.user_agent.clone()
         };
-        let fetch = Fetcher::new(self.client.clone(), user_agent, &self.session);
+        let fetch = Fetcher::new(
+            self.client.clone(),
+            user_agent,
+            &self.session,
+            Arc::clone(&self.cookies),
+        );
         (self.config_with_paths(&cfg), fetch)
     }
 
     /// Cookie generations and listing warm-up state shared by all operations.
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    pub fn cookie_snapshot(&self) -> CookieSnapshot {
+        self.cookies.snapshot()
+    }
+
+    /// True when a browser is available for automatic cookie minting.
+    pub fn cookie_minting_available(&self) -> bool {
+        self.cookies.can_mint()
+    }
+
+    /// True when the minting browser currently has a live process.
+    pub fn browser_running(&self) -> bool {
+        self.browser
+            .read()
+            .expect("browser lock poisoned")
+            .as_ref()
+            .is_some_and(|b| b.is_running())
+    }
+
+    pub fn subscribe_cookie(&self) -> watch::Receiver<()> {
+        self.cookies.subscribe()
     }
 
     // ── dedup ledger ─────────────────────────────────────────────────────
@@ -227,6 +306,12 @@ impl AppCtx {
     pub async fn shutdown(&self) {
         self.begin_shutdown();
         self.transfers.jobs.drain().await;
+        let _config = self.config_update.lock().await;
+        self.cookies.shutdown().await;
+        let browser = self.browser.read().expect("browser lock poisoned").clone();
+        if let Some(browser) = browser {
+            browser.shutdown().await;
+        }
     }
 
     // ── scheduler ────────────────────────────────────────────────────────
@@ -252,6 +337,114 @@ impl AppCtx {
     pub fn take_daily_cancel(&self) -> bool {
         self.daily_cancel.swap(false, Ordering::SeqCst)
     }
+}
+
+/// Match the original settings without copying the account header into SQLite.
+fn configured_cookie_key(cfg: &Config) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(cfg.cookie.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Build the shared cookie store and its browser minter.
+///
+/// Automatic cookie minting is always available; `browser_enabled: false` only
+/// turns the *use* of it off, which is the escape hatch for someone who would
+/// rather paste a `cf_clearance` value in the imported account cookie.
+async fn build_cookie_plumbing(
+    cfg: &Config,
+    database: &Database,
+) -> anyhow::Result<(Arc<CookieStore>, Option<Arc<BrowserMinter>>)> {
+    let browser = build_browser(cfg);
+    let store = CookieStore::new(
+        cfg.clearance_cookie(),
+        cfg.user_agent.clone(),
+        browser
+            .as_ref()
+            .map(|b| persistent_minter(b, cfg, database)),
+    );
+    if let Some(cookie) = crate::storage::p91::cookie::load(
+        database,
+        &cfg.site_base,
+        &configured_cookie_key(cfg),
+        &cfg.user_agent,
+    )
+    .await?
+    {
+        let automatic_user_agent = cfg.user_agent.trim().is_empty();
+        if !automatic_user_agent
+            || crate::cloudflare::cf::user_agent_compatible_with_host(&cookie.user_agent)
+        {
+            store.restore(cookie.value, cookie.user_agent, automatic_user_agent);
+        } else {
+            log::info!(
+                "ignoring persisted 91Porn clearance cookie minted for an incompatible browser platform"
+            );
+        }
+    }
+    Ok((Arc::new(store), browser))
+}
+
+/// Save only successful mints. The refresh gate also serializes settings changes,
+/// so cached credentials retain the exact site and settings that produced them.
+fn persistent_minter(browser: &Arc<BrowserMinter>, cfg: &Config, database: &Database) -> MintFn {
+    let mint = browser.mint_fn();
+    let database = database.clone();
+    let site = cfg.site_base.clone();
+    let configured_cookie = configured_cookie_key(cfg);
+    let configured_user_agent = cfg.user_agent.clone();
+    Arc::new(move || {
+        let mint = mint.clone();
+        let database = database.clone();
+        let site = site.clone();
+        let configured_cookie = configured_cookie.clone();
+        let configured_user_agent = configured_user_agent.clone();
+        Box::pin(async move {
+            let minted = mint().await?;
+            if !minted.cookie.trim().is_empty() {
+                let cookie = crate::storage::p91::cookie::Cookie {
+                    value: minted.cookie.clone(),
+                    user_agent: minted.user_agent.clone(),
+                };
+                if let Err(error) = crate::storage::p91::cookie::save(
+                    &database,
+                    &site,
+                    &configured_cookie,
+                    &configured_user_agent,
+                    &cookie,
+                )
+                .await
+                {
+                    log::warn!("cannot persist 91Porn clearance cookie: {error}");
+                }
+            }
+            Ok(minted)
+        })
+    })
+}
+
+fn build_browser(cfg: &Config) -> Option<Arc<BrowserMinter>> {
+    if !cfg.browser_enabled {
+        return None;
+    }
+
+    let mut opts = BrowserOptions::new(
+        cfg.browser_profile_dir.clone(),
+        cfg.for_link(&cfg.listing_links()[0]).popular_url(1),
+        cfg.user_agent.clone(),
+    );
+    // `CHROME_PATH` lets the container image point at its own Chromium without
+    // the user having to edit anything.
+    opts.executable = if cfg.browser_path.as_os_str().is_empty() {
+        std::env::var_os("CHROME_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+    } else {
+        cfg.browser_path.clone()
+    };
+    Some(Arc::new(BrowserMinter::new(opts)))
 }
 
 #[cfg(test)]
@@ -432,7 +625,8 @@ mod tests {
             max_pages: 2,
             prefer_hd: false,
             ..ctx.config()
-        });
+        })
+        .await;
         let (old_cfg, old_fetch) = ctx.request_context();
         let run_ctx = ctx.clone();
         let daily = tokio::spawn(async move {
@@ -461,7 +655,8 @@ mod tests {
             site_base: new_url.clone(),
             cookie: "account=new".into(),
             ..ctx.config()
-        });
+        })
+        .await;
         assert!(!ctx.session().is_warm());
         let (new_cfg, new_fetch) = ctx.request_context();
         assert_eq!(old_cfg.site_base, old_url);

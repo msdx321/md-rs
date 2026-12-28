@@ -14,7 +14,8 @@ use anyhow::Context;
 use dom_query::Document;
 use url::Url;
 
-use crate::jav::source::http::{Fetcher, MediaRejected, log_url, validate_media_body};
+use crate::cloudflare::log_url;
+use crate::jav::source::http::{Fetcher, MediaRejected, validate_media_body};
 
 use m3u8::{M3u8Info, parse_master_variants, parse_media_m3u8, select_audio_uri, select_variant};
 

@@ -1,4 +1,5 @@
 //! 91Porn download ledger and scheduler state.
+pub mod cookie;
 pub use super::video::{HistorySummary, Record};
 pub use super::video_repository::{Provider, Repository};
 
