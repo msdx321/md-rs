@@ -108,6 +108,15 @@ async fn put_config(
     State(ctx): State<Arc<AppCtx>>,
     Json(patch): Json<Value>,
 ) -> ApiResult<Json<Config>> {
+    // A disconnected client must not interrupt publication after the file is saved.
+    ctx.jobs
+        .spawn(apply_config_patch(Arc::clone(&ctx), patch))
+        .ok_or_else(|| ApiError::bad_request("service shutting down; settings rejected"))?
+        .await
+        .map_err(|error| ApiError::internal(format!("settings task failed: {error}")))?
+}
+
+async fn apply_config_patch(ctx: Arc<AppCtx>, patch: Value) -> ApiResult<Json<Config>> {
     let _update = ctx.config_update.lock().await;
     let current = serde_json::to_value(ctx.config())?;
     let mut merged = current;
